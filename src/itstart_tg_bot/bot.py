@@ -21,8 +21,10 @@ from .service import (
     block_user,
     get_preferences,
     get_subscriptions,
+    get_subscriptions_with_tags,
     parse_notify_time,
     search_publications,
+    set_subscription_days,
     set_subscription_freshness,
     set_subscription_notify,
     split_tokens,
@@ -96,8 +98,50 @@ NOTIFY_MODE_LABELS: dict[NotifyMode, str] = {
     NotifyMode.off: "Выключить",
 }
 
+# Дни недели: индекс = Monday=0 ... Sunday=6. В notify_days_mask бит N = день N.
+WEEKDAY_LABELS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+WEEKDAY_MASK_ALL = 0b1111111  # 127
+WEEKDAY_MASK_WORKDAYS = 0b0011111  # Mon..Fri = 31
+WEEKDAY_MASK_WEEKENDS = 0b1100000  # Sat+Sun = 96
 
-def _notify_mode_keyboard(prefix: str) -> InlineKeyboardMarkup:
+
+def _format_days_mask(mask: int) -> str:
+    if mask == 0:
+        return "не выбрано"
+    if mask == WEEKDAY_MASK_ALL:
+        return "каждый день"
+    if mask == WEEKDAY_MASK_WORKDAYS:
+        return "будни"
+    if mask == WEEKDAY_MASK_WEEKENDS:
+        return "выходные"
+    chosen = [WEEKDAY_LABELS[i] for i in range(7) if mask & (1 << i)]
+    return ", ".join(chosen)
+
+
+def _days_keyboard(prefix: str, mask: int) -> InlineKeyboardMarkup:
+    def btn(idx: int) -> InlineKeyboardButton:
+        label = WEEKDAY_LABELS[idx]
+        if mask & (1 << idx):
+            label = f"✓ {label}"
+        return InlineKeyboardButton(text=label, callback_data=f"{prefix}:toggle:{idx}")
+
+    rows = [
+        [btn(0), btn(1), btn(2), btn(3)],
+        [btn(4), btn(5), btn(6)],
+        [
+            InlineKeyboardButton(text="Все", callback_data=f"{prefix}:preset:all"),
+            InlineKeyboardButton(text="Будни", callback_data=f"{prefix}:preset:workdays"),
+            InlineKeyboardButton(text="Выходные", callback_data=f"{prefix}:preset:weekends"),
+        ],
+        [InlineKeyboardButton(text="✅ Готово", callback_data=f"{prefix}:done")],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _notify_mode_keyboard(
+    prefix: str, exclude: set[NotifyMode] | None = None
+) -> InlineKeyboardMarkup:
+    exclude = exclude or set()
     rows = [
         [
             InlineKeyboardButton(
@@ -106,6 +150,7 @@ def _notify_mode_keyboard(prefix: str) -> InlineKeyboardMarkup:
             )
         ]
         for mode in NotifyMode
+        if mode not in exclude
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -144,35 +189,62 @@ def _build_dispatcher() -> Dispatcher:
         choose_freshness = State()
         choose_notify_mode = State()
         choose_notify_time = State()
+        choose_notify_days = State()
 
     class UnsubscribeStates(StatesGroup):
         choose_types = State()
         tags = State()
 
+    async def _send_how_to(message: types.Message) -> None:
+        text = (
+            "👋 <b>Привет!</b> Я присылаю вакансии, стажировки, конференции и "
+            "хакатоны с hh.ru по компаниям.\n\n"
+            "<b>Как это работает</b>\n"
+            "1️⃣ <b>Подпишись</b> — /subscribe\n"
+            "   Мастер задаст 8 вопросов:\n"
+            "   • какие типы постов интересуют (jobs/internships/…),\n"
+            "   • сфера (разработчик / тестировщик / …),\n"
+            "   • платформа / язык (python / ios / java / …),\n"
+            "   • доп. теги (remote, office, hybrid, full-time, …),\n"
+            "   • окно свежести (день / неделя / месяц …),\n"
+            "   • когда слать уведомления (сразу / по расписанию),\n"
+            "   • в какое время и в какие дни недели (если расписание).\n\n"
+            "2️⃣ <b>Получай автоматически</b> — если выбрал <i>сразу</i>, "
+            "пост приходит, как только вакансия появилась. Если <i>по "
+            "расписанию</i> — сводкой в выбранное время.\n\n"
+            "3️⃣ <b>Ищи вручную</b> кнопками внизу или командами:\n"
+            "   • /jobs — вакансии\n"
+            "   • /internships — стажировки\n"
+            "   • /conferences — конференции\n"
+            "   • /contests — хакатоны/конкурсы\n"
+            "   Без аргументов — использует теги и свежесть твоей подписки. "
+            "С аргументами (<code>/jobs python remote</code>) — фильтрует "
+            "только по ним.\n\n"
+            "<b>Как менять предпочтения</b>\n"
+            "   • /preferences — посмотреть текущие теги\n"
+            "   • /settings — сменить окно свежести, режим и время "
+            "уведомлений, дни\n"
+            "   • /subscribe &lt;теги&gt; — <b>добавить</b> теги к подписке "
+            "(например <code>/subscribe jobs python remote</code>)\n"
+            "   • /unsubscribe &lt;теги&gt; — <b>убрать</b> теги "
+            "(например <code>/unsubscribe full-time</code>)\n"
+            "   • /unsubscribe — отписаться полностью\n\n"
+            "<b>Важное</b>\n"
+            "   • Выдача фильтруется через <b>AND</b>: вакансия должна "
+            "содержать <i>все</i> теги подписки. Если выдача пустая — "
+            "убери один‑два редких тега или расширь окно свежести.\n"
+            "   • Окно свежести по умолчанию — <b>неделя</b>. Поменять "
+            "через /settings.\n"
+        )
+        await message.answer(text, reply_markup=MAIN_MENU)
+
     @router.message(Command("start"))
     async def cmd_start(message: types.Message) -> None:
-        await message.answer(
-            "👋 Привет! Я помогу найти вакансии, стажировки, конференции и хакатоны.\n\n"
-            "📝 Подписка: /subscribe (или кнопка «Подписаться»)\n"
-            "🚫 Отписка: /unsubscribe\n"
-            "📋 Предпочтения: /preferences\n"
-            "🔎 Поиск: /jobs /internships /conferences /contests\n\n"
-            "Нажмите нужную кнопку ниже или введите команду.",
-            reply_markup=MAIN_MENU,
-        )
+        await _send_how_to(message)
 
     @router.message(Command("help"))
     async def cmd_help(message: types.Message) -> None:
-        await message.answer(
-            "ℹ️ Справка\n"
-            "• /subscribe [теги] — подписка (без аргументов запустит мастер)\n"
-            "• /unsubscribe [теги] — отписка (без аргументов запустит мастер)\n"
-            "• /preferences — показать сохранённые теги\n"
-            "• /settings — изменить окно свежести по подпискам\n"
-            "• /jobs /internships /conferences /contests [теги] — быстрый поиск\n\n"
-            f"{SUBSCRIBE_TIP}",
-            reply_markup=MAIN_MENU,
-        )
+        await _send_how_to(message)
 
     @router.message(Command("subscribe"))
     async def cmd_subscribe(
@@ -203,7 +275,7 @@ def _build_dispatcher() -> Dispatcher:
         await state.set_state(SubscribeStates.choose_types)
         await state.update_data(types=set(), occupation=None, platform=None, extra=[])
         await message.answer(
-            "🔸 Шаг 1/7. Выберите типы публикаций (jobs, internships, conferences, contests).\n"
+            "🔸 Шаг 1/8. Выберите типы публикаций (jobs, internships, conferences, contests).\n"
             "Отправляйте по одному слову. Когда закончите — напишите «далее». Для отмены — «отмена».",
             reply_markup=ReplyKeyboardMarkup(
                 keyboard=[
@@ -232,7 +304,7 @@ def _build_dispatcher() -> Dispatcher:
                 return
             await state.set_state(SubscribeStates.occupation)
             await message.answer(
-                "🔸 Шаг 2/7. Сфера (occupation): разработчик, тестировщик, аналитик, devops, дизайнер…\n"
+                "🔸 Шаг 2/8. Сфера (occupation): разработчик, тестировщик, аналитик, devops, дизайнер…\n"
                 "Введите одно или несколько слов или напишите «пропустить».",
                 reply_markup=ReplyKeyboardMarkup(
                     keyboard=[[KeyboardButton(text="пропустить")], [KeyboardButton(text="отмена")]],
@@ -265,7 +337,7 @@ def _build_dispatcher() -> Dispatcher:
             await state.update_data(occupation=text)
         await state.set_state(SubscribeStates.platform)
         await message.answer(
-            "🔸 Шаг 3/7. Платформа или язык (platform/language): ios, android, python, csharp…\n"
+            "🔸 Шаг 3/8. Платформа или язык (platform/language): ios, android, python, csharp…\n"
             "Введите через пробел или напишите «пропустить».",
             reply_markup=ReplyKeyboardMarkup(
                 keyboard=[[KeyboardButton(text="пропустить")], [KeyboardButton(text="отмена")]],
@@ -284,7 +356,7 @@ def _build_dispatcher() -> Dispatcher:
             await state.update_data(platform=text)
         await state.set_state(SubscribeStates.extra)
         await message.answer(
-            "🔸 Шаг 4/7. Доп. параметры: формат (remote/office/hybrid), график (part-time/full-time), "
+            "🔸 Шаг 4/8. Доп. параметры: формат (remote/office/hybrid), график (part-time/full-time), "
             "город, технология. Введите через пробел или «пропустить».",
             reply_markup=ReplyKeyboardMarkup(
                 keyboard=[[KeyboardButton(text="пропустить")], [KeyboardButton(text="отмена")]],
@@ -315,7 +387,7 @@ def _build_dispatcher() -> Dispatcher:
         await state.update_data(tokens=tokens)
         await state.set_state(SubscribeStates.choose_freshness)
         await message.answer(
-            "🔸 Шаг 5/7. За какой период показывать публикации? "
+            "🔸 Шаг 5/8. За какой период показывать публикации? "
             "Выберите окно — более старые в рассылку попадать не будут.",
             reply_markup=_freshness_keyboard("freshness_fsm"),
         )
@@ -337,8 +409,10 @@ def _build_dispatcher() -> Dispatcher:
         await state.update_data(freshness=freshness.value)
         await state.set_state(SubscribeStates.choose_notify_mode)
         await callback.message.answer(
-            "🔸 Шаг 6/7. Когда присылать уведомления по этим подпискам?",
-            reply_markup=_notify_mode_keyboard("notify_mode_fsm"),
+            "🔸 Шаг 6/8. Когда присылать уведомления по этим подпискам?",
+            reply_markup=_notify_mode_keyboard(
+                "notify_mode_fsm", exclude={NotifyMode.off}
+            ),
         )
 
     async def _finalize_subscribe_fsm(
@@ -348,6 +422,7 @@ def _build_dispatcher() -> Dispatcher:
         freshness: FreshnessWindow,
         notify_mode: NotifyMode,
         notify_time,
+        notify_days_mask: int | None = None,
     ) -> None:
         data = await state.get_data()
         tokens = list(data.get("tokens", []))
@@ -363,6 +438,7 @@ def _build_dispatcher() -> Dispatcher:
                     freshness=freshness,
                     notify_mode=notify_mode,
                     notify_time=notify_time,
+                    notify_days_mask=notify_days_mask,
                 )
             except ValueError as exc:
                 await chat_reply(f"⚠️ {exc}\n\n{SUBSCRIBE_TIP}", reply_markup=MAIN_MENU)
@@ -372,6 +448,8 @@ def _build_dispatcher() -> Dispatcher:
         notify_line = NOTIFY_MODE_LABELS[notify_mode]
         if notify_mode == NotifyMode.scheduled and notify_time is not None:
             notify_line += f" в {notify_time.strftime('%H:%M')} МСК"
+            mask = notify_days_mask if notify_days_mask is not None else WEEKDAY_MASK_ALL
+            notify_line += f", {_format_days_mask(mask)}"
         await chat_reply(
             _format_subscribe_success(result)
             + f"\n• Окно свежести: {FRESHNESS_LABELS[freshness]}"
@@ -400,7 +478,7 @@ def _build_dispatcher() -> Dispatcher:
             await state.update_data(notify_mode=mode.value)
             await state.set_state(SubscribeStates.choose_notify_time)
             await callback.message.answer(
-                "🔸 Шаг 7/7. Во сколько по МСК присылать дайджест? "
+                "🔸 Шаг 7/8. Во сколько по МСК присылать дайджест? "
                 "Введите время в формате ЧЧ:ММ, например `09:00` или `18:30`."
             )
             return
@@ -429,18 +507,95 @@ def _build_dispatcher() -> Dispatcher:
                 "⚠️ Не удалось прочитать время. Попробуйте формат `09:00` или «отмена»."
             )
             return
-        data = await state.get_data()
-        freshness = FreshnessWindow(data.get("freshness", FreshnessWindow.week.value))
-        if message.from_user is None:
-            return
-        await _finalize_subscribe_fsm(
-            state,
-            message.from_user.id,
-            message.answer,
-            freshness,
-            NotifyMode.scheduled,
-            notify_time,
+        await state.update_data(
+            notify_time=notify_time.strftime("%H:%M"),
+            notify_days_mask=WEEKDAY_MASK_ALL,
         )
+        await state.set_state(SubscribeStates.choose_notify_days)
+        await message.answer(
+            "🔸 Шаг 8/8. В какие дни присылать дайджест? "
+            "Нажмите дни для вкл/выкл или выберите пресет, затем «Готово».",
+            reply_markup=_days_keyboard("days_fsm", WEEKDAY_MASK_ALL),
+        )
+
+    @router.callback_query(SubscribeStates.choose_notify_days, F.data.startswith("days_fsm:"))
+    async def subscribe_choose_notify_days(
+        callback: types.CallbackQuery, state: FSMContext
+    ) -> None:
+        await callback.answer()
+        if not callback.data or not callback.message or not callback.from_user:
+            return
+        data = await state.get_data()
+        mask = int(data.get("notify_days_mask", WEEKDAY_MASK_ALL))
+        parts = callback.data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+
+        if action == "toggle" and len(parts) == 3:
+            try:
+                idx = int(parts[2])
+            except ValueError:
+                return
+            if 0 <= idx < 7:
+                mask ^= 1 << idx
+        elif action == "preset" and len(parts) == 3:
+            preset = parts[2]
+            mask = {
+                "all": WEEKDAY_MASK_ALL,
+                "workdays": WEEKDAY_MASK_WORKDAYS,
+                "weekends": WEEKDAY_MASK_WEEKENDS,
+            }.get(preset, mask)
+        elif action == "done":
+            if mask == 0:
+                await callback.message.answer(
+                    "⚠️ Нужно выбрать хотя бы один день."
+                )
+                return
+            freshness = FreshnessWindow(
+                data.get("freshness", FreshnessWindow.week.value)
+            )
+            time_str = data.get("notify_time")
+            notify_time = parse_notify_time(time_str) if time_str else None
+            await _finalize_subscribe_fsm(
+                state,
+                callback.from_user.id,
+                callback.message.answer,
+                freshness,
+                NotifyMode.scheduled,
+                notify_time,
+                mask,
+            )
+            return
+
+        await state.update_data(notify_days_mask=mask)
+        try:
+            await callback.message.edit_reply_markup(
+                reply_markup=_days_keyboard("days_fsm", mask)
+            )
+        except Exception:
+            await callback.message.answer(
+                f"Выбрано: {_format_days_mask(mask)}",
+                reply_markup=_days_keyboard("days_fsm", mask),
+            )
+
+    type_label_map = {
+        PublicationType.job: "💼 Вакансии",
+        PublicationType.internship: "🧑‍🎓 Стажировки",
+        PublicationType.conference: "🎤 Конференции",
+        PublicationType.contest: "🏆 Хакатоны",
+    }
+
+    async def _format_subscriptions_summary(session, tg_id: int) -> str:
+        items = await get_subscriptions_with_tags(session, tg_id)
+        if not items:
+            return "🫙 Активных подписок нет."
+        lines = ["📋 Твои подписки:"]
+        for sub, tag_names in items:
+            title = type_label_map.get(
+                sub.publication_type, str(sub.publication_type)
+            )
+            tags_str = ", ".join(tag_names) if tag_names else "без тегов"
+            lines.append(f"• {title} — {tags_str}")
+        return "\n".join(lines)
 
     @router.message(Command("unsubscribe"))
     async def cmd_unsubscribe(
@@ -455,13 +610,23 @@ def _build_dispatcher() -> Dispatcher:
         if tokens:
             async with Session() as session:
                 result = await unsubscribe_tokens(session, message.from_user.id, tokens)
+                summary = await _format_subscriptions_summary(
+                    session, message.from_user.id
+                )
             await message.answer(
-                _format_unsubscribe_success(result),
+                _format_unsubscribe_success(result) + "\n\n" + summary,
                 reply_markup=MAIN_MENU,
             )
             return
 
-        # Пошаговый режим
+        # Пошаговый режим — перед стартом показываем текущие подписки.
+        async with Session() as session:
+            summary = await _format_subscriptions_summary(session, message.from_user.id)
+        await message.answer(summary, reply_markup=MAIN_MENU)
+
+        if "Активных подписок нет" in summary:
+            return
+
         await state.set_state(UnsubscribeStates.choose_types)
         await state.update_data(types=set(), tags=[])
         await message.answer(
@@ -531,9 +696,10 @@ def _build_dispatcher() -> Dispatcher:
         Session = build_session_maker(engine)
         async with Session() as session:
             result = await unsubscribe_tokens(session, message.from_user.id, tokens)
+            summary = await _format_subscriptions_summary(session, message.from_user.id)
         await state.clear()
         await message.answer(
-            _format_unsubscribe_success(result),
+            _format_unsubscribe_success(result) + "\n\n" + summary,
             reply_markup=MAIN_MENU,
         )
 
@@ -563,8 +729,12 @@ def _build_dispatcher() -> Dispatcher:
             )
             notify_mode = getattr(sub, "notify_mode", NotifyMode.immediate)
             notify_label = NOTIFY_MODE_LABELS[notify_mode]
+            mask = getattr(sub, "notify_days_mask", WEEKDAY_MASK_ALL) or WEEKDAY_MASK_ALL
             if notify_mode == NotifyMode.scheduled and sub.notify_time is not None:
-                notify_label += f" в {sub.notify_time.strftime('%H:%M')} МСК"
+                notify_label += (
+                    f" в {sub.notify_time.strftime('%H:%M')} МСК"
+                    f", {_format_days_mask(mask)}"
+                )
             title = type_labels.get(sub.publication_type, str(sub.publication_type))
             await message.answer(
                 f"{title}\n"
@@ -576,6 +746,34 @@ def _build_dispatcher() -> Dispatcher:
                 "Сменить режим уведомлений:",
                 reply_markup=_notify_mode_keyboard(f"notify_set:{sub.publication_type.value}"),
             )
+            if notify_mode == NotifyMode.scheduled:
+                await message.answer(
+                    "Дни недели:",
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [
+                                InlineKeyboardButton(
+                                    text="Все",
+                                    callback_data=(
+                                        f"days_set:{sub.publication_type.value}:all"
+                                    ),
+                                ),
+                                InlineKeyboardButton(
+                                    text="Будни",
+                                    callback_data=(
+                                        f"days_set:{sub.publication_type.value}:workdays"
+                                    ),
+                                ),
+                                InlineKeyboardButton(
+                                    text="Выходные",
+                                    callback_data=(
+                                        f"days_set:{sub.publication_type.value}:weekends"
+                                    ),
+                                ),
+                            ]
+                        ]
+                    ),
+                )
 
     @router.callback_query(F.data.startswith("freshness_set:"))
     async def cb_set_freshness(callback: types.CallbackQuery) -> None:
@@ -648,6 +846,40 @@ def _build_dispatcher() -> Dispatcher:
         else:
             await callback.message.answer("⚠️ Подписка не найдена.")
 
+    @router.callback_query(F.data.startswith("days_set:"))
+    async def cb_set_days(callback: types.CallbackQuery) -> None:
+        await callback.answer()
+        if not callback.data or not callback.from_user or not callback.message:
+            return
+        parts = callback.data.split(":")
+        if len(parts) != 3:
+            return
+        _, pub_type_value, preset = parts
+        try:
+            pub_type = PublicationType(pub_type_value)
+        except ValueError:
+            return
+        mask = {
+            "all": WEEKDAY_MASK_ALL,
+            "workdays": WEEKDAY_MASK_WORKDAYS,
+            "weekends": WEEKDAY_MASK_WEEKENDS,
+        }.get(preset)
+        if mask is None:
+            return
+        settings_obj = get_settings()
+        engine = build_engine(settings_obj)
+        Session = build_session_maker(engine)
+        async with Session() as session:
+            ok = await set_subscription_days(
+                session, callback.from_user.id, pub_type, mask
+            )
+        if ok:
+            await callback.message.answer(
+                f"✅ Дни обновлены: {_format_days_mask(mask)}"
+            )
+        else:
+            await callback.message.answer("⚠️ Подписка не найдена.")
+
     @router.message(NotifyTimeState.waiting)
     async def set_notify_time_handler(
         message: types.Message, state: FSMContext
@@ -702,15 +934,39 @@ def _build_dispatcher() -> Dispatcher:
         engine = build_engine(settings)
         Session = build_session_maker(engine)
         async with Session() as session:
-            prefs = await get_preferences(session, message.from_user.id)
-        if not prefs:
-            await message.answer(
-                "🫙 Предпочтения не заданы. Используйте /subscribe.", reply_markup=MAIN_MENU
+            subs_summary = await _format_subscriptions_summary(
+                session, message.from_user.id
             )
-            return
-        lines = []
-        for cat, names in prefs.items():
-            pretty_cat = {
+            prefs = await get_preferences(session, message.from_user.id)
+            subs_full = await get_subscriptions(session, message.from_user.id)
+
+        blocks: list[str] = [subs_summary]
+
+        # Настройки доставки по каждой подписке (freshness + notify)
+        if subs_full:
+            type_labels = type_label_map
+            details: list[str] = []
+            for sub in subs_full:
+                fresh_lbl = FRESHNESS_LABELS.get(
+                    getattr(sub, "freshness", FreshnessWindow.week), "Неделя"
+                )
+                mode = getattr(sub, "notify_mode", NotifyMode.immediate)
+                notify_lbl = NOTIFY_MODE_LABELS[mode]
+                if mode == NotifyMode.scheduled and sub.notify_time is not None:
+                    mask = getattr(sub, "notify_days_mask", WEEKDAY_MASK_ALL) or WEEKDAY_MASK_ALL
+                    notify_lbl += (
+                        f" в {sub.notify_time.strftime('%H:%M')} МСК, "
+                        f"{_format_days_mask(mask)}"
+                    )
+                title = type_labels.get(sub.publication_type, str(sub.publication_type))
+                details.append(
+                    f"{title}\n  окно: <b>{fresh_lbl}</b>\n  уведомления: <b>{notify_lbl}</b>"
+                )
+            blocks.append("⚙️ Настройки:\n" + "\n".join(details))
+
+        # Общий список тегов (user_preferences, агрегированный по категориям)
+        if prefs:
+            cat_labels = {
                 "format": "Формат",
                 "occupation": "Сфера",
                 "platform": "Платформа",
@@ -718,9 +974,18 @@ def _build_dispatcher() -> Dispatcher:
                 "location": "Город",
                 "technology": "Технологии",
                 "duration": "График",
-            }.get(cat, cat)
-            lines.append(f"• {pretty_cat}: {', '.join(names)}")
-        await message.answer("📋 Ваши предпочтения:\n" + "\n".join(lines), reply_markup=MAIN_MENU)
+            }
+            lines = [
+                f"• {cat_labels.get(cat, cat)}: {', '.join(names)}"
+                for cat, names in prefs.items()
+            ]
+            blocks.append("🏷 Теги-предпочтения:\n" + "\n".join(lines))
+
+        blocks.append(
+            "Изменить: /settings (режим/время/окно/дни), /subscribe &lt;тег&gt; "
+            "(добавить), /unsubscribe &lt;тег&gt; (убрать)."
+        )
+        await message.answer("\n\n".join(blocks), reply_markup=MAIN_MENU)
 
     async def handle_search(
         message: types.Message, pub_type: PublicationType, tokens: list[str]
@@ -728,8 +993,9 @@ def _build_dispatcher() -> Dispatcher:
         settings = get_settings()
         engine = build_engine(settings)
         Session = build_session_maker(engine)
+        tg_id = message.from_user.id if message.from_user else None
         async with Session() as session:
-            pubs = await search_publications(session, pub_type, tokens)
+            pubs = await search_publications(session, pub_type, tokens, tg_id=tg_id)
         if not pubs:
             await message.answer(
                 "😕 Ничего не нашли. Попробуйте убрать часть тегов или изменить тип публикаций.",
@@ -789,7 +1055,7 @@ def _build_dispatcher() -> Dispatcher:
             await state.set_state(SubscribeStates.choose_types)
             await state.update_data(types=set(), occupation=None, platform=None, extra=[])
             await callback.message.answer(
-                "🔸 Шаг 1/7. Выберите типы публикаций (jobs, internships, conferences, contests).\n"
+                "🔸 Шаг 1/8. Выберите типы публикаций (jobs, internships, conferences, contests).\n"
                 "Отправляйте по одному слову. Когда закончите — напишите «далее». Для отмены — «отмена».",
                 reply_markup=ReplyKeyboardMarkup(
                     keyboard=[

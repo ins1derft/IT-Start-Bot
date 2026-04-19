@@ -127,6 +127,8 @@ class TgUserSubscription(Base):
         default=NotifyMode.immediate,
     )
     notify_time: Mapped[time | None] = mapped_column(Time(), nullable=True)
+    # Битовая маска дней недели: бит 0 = Пн, бит 6 = Вс. Default 127 — все дни.
+    notify_days_mask: Mapped[int] = mapped_column(nullable=False, default=127)
 
     user: Mapped[TgUser] = relationship(back_populates="subscriptions")
     tags: Mapped[list[TgUserSubscriptionTag]] = relationship(

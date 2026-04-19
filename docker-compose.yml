@@ -22,9 +22,7 @@ services:
   # Без профиля сервис не стартует и tg-bot идёт к api.telegram.org напрямую.
   proxy:
     profiles: ["proxy"]
-    build:
-      context: .
-      dockerfile: Dockerfile.proxy
+    image: munirsunchalyaev/itstart-proxy:latest
     environment:
       PROXY_SSH_USER: ${PROXY_SSH_USER:-root}
       PROXY_SSH_HOST: ${PROXY_SSH_HOST:-}
@@ -40,9 +38,7 @@ services:
       start_period: 15s
 
   core-api:
-    build:
-      context: .
-      dockerfile: Dockerfile.core
+    image: munirsunchalyaev/itstart-core:latest
     env_file:
       - .env
     environment:
@@ -63,9 +59,7 @@ services:
       - "8000:8000"
 
   tg-bot:
-    build:
-      context: .
-      dockerfile: Dockerfile.bot
+    image: munirsunchalyaev/itstart-tg-bot:latest
     env_file:
       - .env
     environment:
@@ -92,9 +86,7 @@ services:
     # No public ports; bot works via Telegram API
 
   celery-worker:
-    build:
-      context: .
-      dockerfile: Dockerfile.core
+    image: munirsunchalyaev/itstart-core:latest
     env_file:
       - .env
     environment:
@@ -134,9 +126,7 @@ services:
       ]
 
   celery-beat:
-    build:
-      context: .
-      dockerfile: Dockerfile.core
+    image: munirsunchalyaev/itstart-core:latest
     env_file:
       - .env
     environment:
@@ -163,11 +153,9 @@ services:
       ]
 
   admin:
-    build:
-      context: .
-      dockerfile: Dockerfile.admin
-      args:
-        VITE_API_URL: ${VITE_API_URL:-/api}
+    image: munirsunchalyaev/itstart-admin:latest
+    env_file:
+      - .env
     ports:
       - "${ADMIN_PORT:-3000}:80"
     depends_on:

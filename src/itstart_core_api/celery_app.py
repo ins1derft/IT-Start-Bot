@@ -215,6 +215,24 @@ def run_parsers_task():
     asyncio.run(run_parsers())
 
 
+@celery_app.task(name="itstart_core_api.tasks.retag_publications")
+def retag_publications_task():
+    """Пересчитать publication_tags с учётом TAG_ALIASES."""
+    from .db import build_engine, build_session_maker
+    from .parsing_service import retag_publications
+
+    settings = get_settings()
+    engine = build_engine(settings)
+    Session = build_session_maker(engine)
+
+    async def _run():
+        async with Session() as session:
+            return await retag_publications(session)
+
+    count = asyncio.run(_run())
+    logger.info("retag_publications done", extra={"pubs": count})
+
+
 @celery_app.task(name="itstart_core_api.tasks.enqueue_ready_publications")
 def enqueue_ready_publications_task():
     from .tasks import enqueue_ready_publications

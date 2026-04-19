@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
@@ -61,6 +62,8 @@ class HHParser:
         resp.raise_for_status()
         return resp.text
 
+    _VACANCY_URL_RE = re.compile(r"^https?://hh\.ru/vacancy/\d+/?$")
+
     def _extract_urls_from_search(self, html: str) -> List[str]:
         soup = BeautifulSoup(html, "html.parser")
         urls: List[str] = []
@@ -72,6 +75,9 @@ class HHParser:
             # нормализуем — убираем query-параметры hhtmFrom и пр.
             clean = href.split("?", 1)[0]
             full = urljoin(BASE_URL, clean)
+            # отсекаем рекламу (adsrv.hh.ru/click и т.п.)
+            if not self._VACANCY_URL_RE.match(full):
+                continue
             if full not in seen:
                 urls.append(full)
                 seen.add(full)
@@ -134,6 +140,27 @@ class HHParser:
         published = ld.get("datePosted")
         valid_through = ld.get("validThrough")
 
+        # HH не кладёт employmentType/jobLocationType в JSON-LD — информация
+        # рендерится в DOM через data-qa атрибуты. Забираем их и подклеиваем
+        # к description, чтобы автотеггер (_match_tags + TAG_ALIASES) находил
+        # "полный день"/"гибрид"/"удалённо".
+        dom_extra_selectors = [
+            "common-employment-text",
+            "work-schedule-by-days-text",
+            "working-hours-text",
+            "work-formats-text",
+        ]
+        extras: List[str] = []
+        for qa in dom_extra_selectors:
+            el = soup.select_one(f'[data-qa="{qa}"]')
+            if el is not None:
+                text = el.get_text(" ", strip=True)
+                if text:
+                    extras.append(text)
+
+        if extras:
+            description = description + "\n\n" + "\n".join(extras)
+
         if not title or not description:
             return None
 
@@ -148,22 +175,47 @@ class HHParser:
             "deadline_at": valid_through,
         }
 
-    def scrape_employer(
-        self, employer_id: str, max_pages: int = DEFAULT_PAGES, items_on_page: int = 100
+    def scrape_search(
+        self,
+        employer_id: Optional[str] = None,
+        text: Optional[str] = None,
+        employment: Optional[str] = None,
+        pub_type: str = "job",
+        max_pages: int = DEFAULT_PAGES,
+        items_on_page: int = 100,
     ) -> List[Dict]:
+        """Обход hh.ru/search/vacancy по любому из параметров.
+
+        - employer_id задан → вакансии этой компании.
+        - text задан → текстовый поиск по всему hh (как на живом сайте).
+        - employment задан → hh фильтр по занятости (probation для стажировок
+          и т. п.).
+        - pub_type — какое значение type проставить в output items (по умолчанию
+          'job'; для стажировок — 'internship').
+        """
         results: List[Dict] = []
         for page in range(max_pages):
-            params = {
-                "employer_id": employer_id,
+            params: Dict[str, object] = {
                 "items_on_page": items_on_page,
                 "page": page,
             }
+            if employer_id:
+                params["employer_id"] = employer_id
+            if text:
+                params["text"] = text
+            if employment:
+                params["employment"] = employment
             try:
                 html = self._get_html(urljoin(BASE_URL, SEARCH_PATH), params=params)
             except Exception:
                 logger.exception(
                     "hh search fetch failed",
-                    extra={"employer_id": employer_id, "page": page},
+                    extra={
+                        "employer_id": employer_id,
+                        "text": text,
+                        "employment": employment,
+                        "page": page,
+                    },
                 )
                 break
 
@@ -179,22 +231,61 @@ class HHParser:
                     logger.exception("hh detail fetch failed", extra={"url": url})
                     continue
                 if item:
+                    item["type"] = pub_type
                     results.append(item)
                     new_count += 1
 
-            # Если страница не принесла новых объектов — пагинация исчерпана
             if new_count == 0:
                 break
 
         return results
 
+    # Обратная совместимость для старых тестов/скриптов.
+    def scrape_employer(
+        self, employer_id: str, max_pages: int = DEFAULT_PAGES, items_on_page: int = 100
+    ) -> List[Dict]:
+        return self.scrape_search(
+            employer_id=employer_id, max_pages=max_pages, items_on_page=items_on_page
+        )
+
     def scrape_all(
-        self, employer_ids: Iterable[str], max_pages: int = DEFAULT_PAGES
+        self,
+        employer_ids: Iterable[str] = (),
+        text_queries: Iterable[str] = (),
+        employment: Optional[str] = None,
+        pub_type: str = "job",
+        max_pages: int = DEFAULT_PAGES,
     ) -> List[Dict]:
         out: List[Dict] = []
         seen = set()
+        # Если задан employment без employer/text — делаем один глобальный обход
+        if not employer_ids and not text_queries and employment:
+            for item in self.scrape_search(
+                employment=employment, pub_type=pub_type, max_pages=max_pages
+            ):
+                if item["url"] in seen:
+                    continue
+                seen.add(item["url"])
+                out.append(item)
+            return out
         for emp in employer_ids:
-            for item in self.scrape_employer(emp, max_pages=max_pages):
+            for item in self.scrape_search(
+                employer_id=emp,
+                employment=employment,
+                pub_type=pub_type,
+                max_pages=max_pages,
+            ):
+                if item["url"] in seen:
+                    continue
+                seen.add(item["url"])
+                out.append(item)
+        for query in text_queries:
+            for item in self.scrape_search(
+                text=query,
+                employment=employment,
+                pub_type=pub_type,
+                max_pages=max_pages,
+            ):
                 if item["url"] in seen:
                     continue
                 seen.add(item["url"])
@@ -213,12 +304,29 @@ def save_to_file(items: List[Dict], output_path: str) -> str:
 def main() -> None:
     init_sentry("hh_parser")
 
-    argp = argparse.ArgumentParser(description="Scrape hh.ru vacancies by employer_id")
+    argp = argparse.ArgumentParser(
+        description="Scrape hh.ru vacancies by employer_id and/or text query"
+    )
     argp.add_argument(
         "-e",
         "--employer",
-        required=True,
         help="employer_id (или несколько через запятую: 78638,1740)",
+    )
+    argp.add_argument(
+        "-t",
+        "--text",
+        help="Ключевое слово / фраза для поиска по всему hh (как text= на сайте). "
+        "Несколько — через запятую",
+    )
+    argp.add_argument(
+        "--employment",
+        help="Фильтр hh employment: probation (стажировка), full, part и т. п.",
+    )
+    argp.add_argument(
+        "--pub-type",
+        default="job",
+        choices=["job", "internship", "conference", "contest"],
+        help="Значение поля type в итоговом JSON (по умолчанию job).",
     )
     argp.add_argument(
         "-o",
@@ -230,13 +338,23 @@ def main() -> None:
         "--max-pages",
         type=int,
         default=DEFAULT_PAGES,
-        help="Страниц пагинации на employer_id (по 100 вакансий)",
+        help="Страниц пагинации (по 100 вакансий)",
     )
     args = argp.parse_args()
 
-    employer_ids = [e.strip() for e in args.employer.split(",") if e.strip()]
+    employer_ids = [e.strip() for e in (args.employer or "").split(",") if e.strip()]
+    text_queries = [t.strip() for t in (args.text or "").split(",") if t.strip()]
+    if not employer_ids and not text_queries and not args.employment:
+        argp.error("задайте --employer, --text и/или --employment")
+
     parser = HHParser()
-    items = parser.scrape_all(employer_ids, max_pages=args.max_pages)
+    items = parser.scrape_all(
+        employer_ids=employer_ids,
+        text_queries=text_queries,
+        employment=args.employment,
+        pub_type=args.pub_type,
+        max_pages=args.max_pages,
+    )
 
     if args.output in ("-", "/dev/stdout"):
         json.dump(items, sys.stdout, ensure_ascii=False)

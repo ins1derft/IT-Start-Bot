@@ -77,6 +77,7 @@ class SubscriptionRead(Model):
     freshness: FreshnessWindow = FreshnessWindow.week
     notify_mode: NotifyMode = NotifyMode.immediate
     notify_time: time | None = None
+    notify_days_mask: int = 127
     tags: list[SubscriptionTagRead] = Field(default_factory=list)
 
 

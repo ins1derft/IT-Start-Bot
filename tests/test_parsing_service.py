@@ -7,7 +7,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from itstart_core_api import models
 from itstart_core_api.config import Settings
-from itstart_core_api.parsing_service import _normalize_item, run_parsers_once
+from itstart_core_api.parsing_service import (
+    _match_tags,
+    _normalize_item,
+    retag_publications,
+    run_parsers_once,
+)
 
 
 @pytest.mark.asyncio
@@ -267,3 +272,87 @@ async def test_run_parsers_once_accepts_missing_date_by_default(tmp_path, monkey
         pubs = list((await session.execute(select(models.Publication))).scalars())
         assert len(pubs) == 1
         assert pubs[0].vacancy_created_at is None
+
+
+def test_match_tags_uses_russian_aliases():
+    from uuid import uuid4
+
+    tag_remote = models.Tag(id=uuid4(), name="remote", category=models.TagCategory.format)
+    tag_ft = models.Tag(id=uuid4(), name="full-time", category=models.TagCategory.duration)
+    tag_dev = models.Tag(id=uuid4(), name="разработчик", category=models.TagCategory.occupation)
+
+    matched = _match_tags(
+        [tag_remote, tag_ft, tag_dev],
+        "Python developer",
+        "Требуется сотрудник для удалённой работы на полный день",
+    )
+    assert matched == {tag_remote.id, tag_ft.id, tag_dev.id}
+
+
+def test_match_tags_occupation_only_from_title():
+    """Роль должна матчиться только в title."""
+    from uuid import uuid4
+
+    tag_dev = models.Tag(
+        id=uuid4(), name="разработчик", category=models.TagCategory.occupation
+    )
+    tag_python = models.Tag(
+        id=uuid4(), name="python", category=models.TagCategory.language
+    )
+
+    matched = _match_tags(
+        [tag_dev, tag_python],
+        "Технический писатель в VK Pay",
+        "Документация для разработчиков на Python",
+    )
+    assert tag_dev.id not in matched
+    assert tag_python.id in matched
+
+
+@pytest.mark.asyncio
+async def test_retag_publications_updates_tags(tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    db_path = tmp_path / "retag.db"
+    monkeypatch.setenv("POSTGRES_DSN", f"sqlite+aiosqlite:///{db_path}")
+    monkeypatch.setenv("SECRET_KEY", "secret")
+    settings = Settings()
+
+    engine = create_async_engine(settings.database_url, future=True)
+    Session = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(models.Base.metadata.create_all)
+
+    async with Session() as session:
+        remote_tag = models.Tag(
+            id=uuid4(), name="remote", category=models.TagCategory.format
+        )
+        dev_tag = models.Tag(
+            id=uuid4(), name="разработчик", category=models.TagCategory.occupation
+        )
+        session.add_all([remote_tag, dev_tag])
+        now = datetime.datetime.utcnow()
+        pub = models.Publication(
+            id=uuid4(),
+            title="Developer",
+            description="Удалённая работа для инженера-программиста",
+            type=models.PublicationType.job,
+            company="C",
+            url="u-retag",
+            created_at=now,
+            vacancy_created_at=now,
+            status="ready",
+            is_declined=False,
+        )
+        session.add(pub)
+        await session.commit()
+
+    async with Session() as session:
+        count = await retag_publications(session)
+        assert count == 1
+        tag_rows = (
+            await session.execute(select(models.PublicationTag))
+        ).scalars().all()
+        tag_ids = {r.tag_id for r in tag_rows}
+        assert remote_tag.id in tag_ids
+        assert dev_tag.id in tag_ids

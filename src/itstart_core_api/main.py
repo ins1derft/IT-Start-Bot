@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import re
 import logging
 
 import sentry_sdk
@@ -221,6 +222,48 @@ async def seed_startup():
                     is_active=True,
                 )
                 logger.info("Seeded hh parser", extra={"employer_id": employer_id})
+
+        # Seed hh.ru парсер стажировок (hh ?employment=probation → type=internship).
+        hh_internships_source = "hh-internships"
+        existing_hh_int = await session.execute(
+            parser_repo.base_query().where(Parser.source_name == hh_internships_source)
+        )
+        if existing_hh_int.scalar_one_or_none() is None:
+            parser_repo.create(
+                source_name=hh_internships_source,
+                executable_file_path=(
+                    "python3 parsers/hh_parser.py --employment probation "
+                    "--pub-type internship --output -"
+                ),
+                type=ParserType.website_parser,
+                parsing_interval=360,
+                parsing_start_time=datetime.datetime.utcnow(),
+                is_active=True,
+            )
+            logger.info("Seeded hh-internships parser")
+
+        # Seed hh.ru парсеры по текстовым запросам из HH_TEXT_QUERIES.
+        # В отличие от парсеров по employer_id, эти ходят в поиск hh.ru по
+        # ключевому слову (text=...) — захватывают релевантные вакансии со
+        # всех работодателей, а не топ-100 по новизне у одной компании.
+        for query in settings.hh_text_queries:
+            slug = re.sub(r"[^\w-]+", "-", query.lower()).strip("-")
+            source_name = f"hh-q-{slug}"
+            existing = await session.execute(
+                parser_repo.base_query().where(Parser.source_name == source_name)
+            )
+            if existing.scalar_one_or_none() is None:
+                parser_repo.create(
+                    source_name=source_name,
+                    executable_file_path=(
+                        f'python3 parsers/hh_parser.py --text "{query}" --output -'
+                    ),
+                    type=ParserType.website_parser,
+                    parsing_interval=180,
+                    parsing_start_time=datetime.datetime.utcnow(),
+                    is_active=True,
+                )
+                logger.info("Seeded hh text parser", extra={"query": query})
 
         await session.commit()
 

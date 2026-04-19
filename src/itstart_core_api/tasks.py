@@ -389,10 +389,14 @@ async def deliver_due() -> int:
         t_minutes = t.hour * 60 + t.minute
         return abs(now_minutes - t_minutes) <= 0  # минутное окно, ровно совпавшее
 
+    msk_weekday = _msk_now(settings).weekday()  # Mon=0 ... Sun=6
     dispatched = 0
     async with Session() as session:
         for sub, user in rows:
             if sub.notify_time is None or not _within_window(sub.notify_time):
+                continue
+            mask = getattr(sub, "notify_days_mask", 127) or 0
+            if not mask & (1 << msk_weekday):
                 continue
             pending = await session.execute(
                 select(PublicationDelivery, Publication)

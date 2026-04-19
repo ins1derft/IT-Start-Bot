@@ -154,6 +154,7 @@ class SubscriptionRepository(BaseRepository):
         freshness: FreshnessWindow | None = None,
         notify_mode: NotifyMode | None = None,
         notify_time: datetime.time | None = None,
+        notify_days_mask: int | None = None,
     ) -> TgUserSubscription:
         result = await self.session.execute(
             select(TgUserSubscription).where(
@@ -173,6 +174,8 @@ class SubscriptionRepository(BaseRepository):
                 sub.notify_time = (
                     notify_time if notify_mode == NotifyMode.scheduled else None
                 )
+            if notify_days_mask is not None:
+                sub.notify_days_mask = notify_days_mask
             return sub
         sub = TgUserSubscription(
             user_id=user_id,
@@ -181,6 +184,7 @@ class SubscriptionRepository(BaseRepository):
             freshness=freshness or FreshnessWindow.week,
             notify_mode=notify_mode or NotifyMode.immediate,
             notify_time=notify_time if (notify_mode == NotifyMode.scheduled) else None,
+            notify_days_mask=notify_days_mask if notify_days_mask is not None else 127,
         )
         self.session.add(sub)
         return sub

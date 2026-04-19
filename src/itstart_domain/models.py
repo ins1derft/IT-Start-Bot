@@ -104,6 +104,8 @@ class TgUserSubscription(BaseModel):
     freshness: FreshnessWindow = FreshnessWindow.week
     notify_mode: NotifyMode = NotifyMode.immediate
     notify_time: datetime | None = None
+    # Битовая маска дней: бит 0 = Пн, бит 6 = Вс. 127 = все 7 дней.
+    notify_days_mask: int = 127
 
 
 class TgUserSubscriptionTag(BaseModel):
