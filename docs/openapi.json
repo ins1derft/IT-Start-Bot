@@ -376,9 +376,16 @@
             "type": "string"
           },
           "vacancy_created_at": {
-            "format": "date-time",
-            "title": "Vacancy Created At",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vacancy Created At"
           }
         },
         "required": [
@@ -389,7 +396,6 @@
           "company",
           "url",
           "created_at",
-          "vacancy_created_at",
           "is_edited",
           "is_declined",
           "status"

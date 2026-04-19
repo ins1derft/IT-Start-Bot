@@ -8,7 +8,14 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from itstart_domain import AdminRole, ParserType, PublicationType, TagCategory
+from itstart_domain import (
+    AdminRole,
+    FreshnessWindow,
+    NotifyMode,
+    ParserType,
+    PublicationType,
+    TagCategory,
+)
 
 from .models import (
     AdminAuditLog,
@@ -140,7 +147,14 @@ class SubscriptionRepository(BaseRepository):
     model = TgUserSubscription
 
     async def upsert_subscription(
-        self, user_id: UUID, pub_type: PublicationType, deadline_reminder: bool = True
+        self,
+        user_id: UUID,
+        pub_type: PublicationType,
+        deadline_reminder: bool = True,
+        freshness: FreshnessWindow | None = None,
+        notify_mode: NotifyMode | None = None,
+        notify_time: datetime.time | None = None,
+        notify_days_mask: int | None = None,
     ) -> TgUserSubscription:
         result = await self.session.execute(
             select(TgUserSubscription).where(
@@ -153,9 +167,24 @@ class SubscriptionRepository(BaseRepository):
         sub = result.scalar_one_or_none()
         if sub:
             sub.deadline_reminder = deadline_reminder
+            if freshness is not None:
+                sub.freshness = freshness
+            if notify_mode is not None:
+                sub.notify_mode = notify_mode
+                sub.notify_time = (
+                    notify_time if notify_mode == NotifyMode.scheduled else None
+                )
+            if notify_days_mask is not None:
+                sub.notify_days_mask = notify_days_mask
             return sub
         sub = TgUserSubscription(
-            user_id=user_id, publication_type=pub_type, deadline_reminder=deadline_reminder
+            user_id=user_id,
+            publication_type=pub_type,
+            deadline_reminder=deadline_reminder,
+            freshness=freshness or FreshnessWindow.week,
+            notify_mode=notify_mode or NotifyMode.immediate,
+            notify_time=notify_time if (notify_mode == NotifyMode.scheduled) else None,
+            notify_days_mask=notify_days_mask if notify_days_mask is not None else 127,
         )
         self.session.add(sub)
         return sub

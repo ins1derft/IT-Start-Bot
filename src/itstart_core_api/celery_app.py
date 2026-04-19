@@ -47,6 +47,16 @@ def _build_beat_schedule(settings) -> dict[str, Any]:
         },
     }
 
+    if settings.delivery_v2_enabled:
+        schedule["enqueue-ready-publications"] = {
+            "task": "itstart_core_api.tasks.enqueue_ready_publications",
+            "schedule": datetime.timedelta(minutes=5),
+        }
+        schedule["deliver-due"] = {
+            "task": "itstart_core_api.tasks.deliver_due",
+            "schedule": datetime.timedelta(minutes=1),
+        }
+
     try:
         schedules = asyncio.run(_fetch_publication_schedules())
     except Exception:
@@ -203,3 +213,35 @@ def run_parsers_task():
     from .tasks import run_parsers
 
     asyncio.run(run_parsers())
+
+
+@celery_app.task(name="itstart_core_api.tasks.retag_publications")
+def retag_publications_task():
+    """Пересчитать publication_tags с учётом TAG_ALIASES."""
+    from .db import build_engine, build_session_maker
+    from .parsing_service import retag_publications
+
+    settings = get_settings()
+    engine = build_engine(settings)
+    Session = build_session_maker(engine)
+
+    async def _run():
+        async with Session() as session:
+            return await retag_publications(session)
+
+    count = asyncio.run(_run())
+    logger.info("retag_publications done", extra={"pubs": count})
+
+
+@celery_app.task(name="itstart_core_api.tasks.enqueue_ready_publications")
+def enqueue_ready_publications_task():
+    from .tasks import enqueue_ready_publications
+
+    asyncio.run(enqueue_ready_publications())
+
+
+@celery_app.task(name="itstart_core_api.tasks.deliver_due")
+def deliver_due_task():
+    from .tasks import deliver_due
+
+    asyncio.run(deliver_due())

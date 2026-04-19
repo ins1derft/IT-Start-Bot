@@ -49,32 +49,36 @@ def _parse_conference_rows(soup: BeautifulSoup) -> List[Dict]:
         vacancy_created_at = None
         event_iso = None
         if date_text:
+            # На странице Podlodka год рядом с датой не указан; раздел с
+            # прошедшими конференциями отсутствует — все карточки это анонсы
+            # будущих событий. Эвристика: если день+месяц уже прошли в текущем
+            # году, значит событие в следующем году.
+            now_utc = datetime.now(timezone.utc)
+            months = {
+                "января": 1,
+                "февраля": 2,
+                "марта": 3,
+                "апреля": 4,
+                "мая": 5,
+                "июня": 6,
+                "июля": 7,
+                "августа": 8,
+                "сентября": 9,
+                "октября": 10,
+                "ноября": 11,
+                "декабря": 12,
+            }
             try:
-                dt = datetime.strptime(f"{date_text} {datetime.now(timezone.utc).year}", "%d %B %Y")
-                event_iso = dt.replace(tzinfo=timezone.utc).isoformat()
-            except ValueError:
-                months = {
-                    "января": 1,
-                    "февраля": 2,
-                    "марта": 3,
-                    "апреля": 4,
-                    "мая": 5,
-                    "июня": 6,
-                    "июля": 7,
-                    "августа": 8,
-                    "сентября": 9,
-                    "октября": 10,
-                    "ноября": 11,
-                    "декабря": 12,
-                }
-                try:
-                    day, month_name = date_text.split()
-                    month = months.get(month_name.lower())
-                    if month:
-                        dt = datetime(year=datetime.now(timezone.utc).year, month=month, day=int(day))
-                        event_iso = dt.replace(tzinfo=timezone.utc).isoformat()
-                except Exception:
-                    event_iso = None
+                day_str, month_name = date_text.split()
+                month = months.get(month_name.lower())
+                if month:
+                    day = int(day_str)
+                    dt = datetime(year=now_utc.year, month=month, day=day, tzinfo=timezone.utc)
+                    if dt.date() < now_utc.date():
+                        dt = dt.replace(year=now_utc.year + 1)
+                    event_iso = dt.isoformat()
+            except Exception:
+                event_iso = None
 
         # Если удалось вытащить дату конфы, используем её и как дату проведения, и как created_at.
         vacancy_created_at = event_iso

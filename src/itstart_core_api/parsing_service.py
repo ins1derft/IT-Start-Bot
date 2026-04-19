@@ -5,6 +5,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import shlex
 import sys
 from collections.abc import Iterable
@@ -15,7 +16,7 @@ import sentry_sdk
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from itstart_domain import PublicationType
+from itstart_domain import PublicationType, TagCategory
 
 from .config import Settings
 from .models import Parser, ParsingResult, Publication, Tag
@@ -36,7 +37,7 @@ class NormalizedItem:
     url: str
     type: PublicationType
     created_at: datetime.datetime
-    vacancy_created_at: datetime.datetime
+    vacancy_created_at: datetime.datetime | None
 
 
 @dataclass
@@ -47,7 +48,9 @@ class ParserRunStats:
     saved: int
 
 
-def _parse_datetime(value: Any, fallback: datetime.datetime) -> datetime.datetime:
+def _parse_datetime(
+    value: Any, fallback: datetime.datetime | None
+) -> datetime.datetime | None:
     if isinstance(value, datetime.datetime):
         dt = value
     elif isinstance(value, str):
@@ -79,8 +82,8 @@ def _normalize_item(raw: dict[str, Any], now: datetime.datetime) -> NormalizedIt
     except ValueError:
         pub_type = PublicationType.job
 
-    created_at = _parse_datetime(raw.get("created_at"), now)
-    vacancy_created_at = _parse_datetime(raw.get("vacancy_created_at"), created_at)
+    created_at = _parse_datetime(raw.get("created_at"), now) or now
+    vacancy_created_at = _parse_datetime(raw.get("vacancy_created_at"), None)
 
     return NormalizedItem(
         title=title,
@@ -167,9 +170,89 @@ def _is_due(parser: Parser, results: list[ParsingResult], now: datetime.datetime
     return now >= due_at
 
 
-def _match_tags(tags: Iterable[Tag], text: str) -> set[Any]:
-    haystack = text.casefold()
-    return {tag.id for tag in tags if tag.name.casefold() in haystack}
+# Синонимы тегов для автотеггинга. Значения — regex с word-boundaries, чтобы
+# избежать ложных срабатываний (например, «разработки» не должно матчиться
+# алиасом тега «разработчик»). Ключи — имена тегов в нижнем регистре.
+TAG_ALIASES: dict[str, list[str]] = {
+    # формат работы
+    "remote": [r"\bremote\b", r"\bудал[её]нн\w*", r"\bдистанцион\w*", r"\bудал[её]нк\w*"],
+    "office": [r"\boffice\b", r"\bофис\w*"],
+    "hybrid": [r"\bhybrid\b", r"\bгибрид\w*"],
+    # график (точные формулировки с data-qa у hh.ru)
+    "full-time": [
+        r"\bfull[- ]?time\b",
+        r"\bfulltime\b",
+        r"\bполный день\b",
+        r"\bполная занятост\w*",
+        r"\bполная рабочая\w*",
+    ],
+    "part-time": [
+        r"\bpart[- ]?time\b",
+        r"\bparttime\b",
+        r"\bчастичная занятост\w*",
+        r"\bнеполн\w*",
+    ],
+    # роли (морфология русского через \w{0,5})
+    "разработчик": [r"\bразработчик\w{0,5}\b", r"\bdeveloper\b", r"\bинженер-программист\w{0,5}\b"],
+    "тестировщик": [r"\bтестировщ\w{0,5}\b", r"\bqa\b", r"\btest engineer\w{0,5}\b"],
+    "аналитик": [r"\bаналитик\w{0,5}\b", r"\banalyst\b"],
+    "devops": [r"\bdevops\b", r"\bsre\b", r"\bsite reliability\b"],
+    "дизайнер": [r"\bдизайн[еs]?р\w{0,5}\b", r"\bdesigner\b"],
+    "менеджер": [r"\bменеджер\w{0,5}\b", r"\bmanager\b", r"\bproduct owner\b"],
+}
+
+
+def _match_tags(tags: Iterable[Tag], title: str, description: str) -> set[Any]:
+    """Находит теги, совпадающие с текстом.
+
+    Роли (category=occupation) ищутся только в title — иначе «Технический
+    писатель», упоминающий «наших разработчиков», ложно получит тег
+    «разработчик». Всё остальное (технологии, формат, график) матчится в
+    объединённом тексте title+description.
+    """
+    title_hay = title.casefold()
+    full_hay = f"{title} {description}".casefold()
+    result: set[Any] = set()
+    for tag in tags:
+        key = tag.name.casefold()
+        haystack = title_hay if tag.category == TagCategory.occupation else full_hay
+        patterns = TAG_ALIASES.get(key)
+        if patterns is None:
+            if re.search(rf"\b{re.escape(key)}\b", haystack):
+                result.add(tag.id)
+            continue
+        for pattern in patterns:
+            if re.search(pattern, haystack):
+                result.add(tag.id)
+                break
+    return result
+
+
+async def retag_publications(session: AsyncSession) -> int:
+    """Пересчитать publication_tags для всех публикаций.
+
+    Удаляет существующие теги и применяет актуальный `_match_tags` с учётом
+    TAG_ALIASES. Возвращает количество публикаций, обработанных.
+    """
+    from sqlalchemy import delete as sa_delete
+
+    tag_repo = TagRepository(session)
+    tags = await tag_repo.get_all()
+
+    res = await session.execute(select(Publication))
+    publications = list(res.scalars())
+
+    # Удаляем старые связи одним запросом — быстрее чем по одной
+    await session.execute(sa_delete(Publication.__table__.metadata.tables["publication_tags"]))
+    await session.flush()
+
+    pub_repo = PublicationRepository(session)
+    for pub in publications:
+        tag_ids = _match_tags(tags, pub.title or "", pub.description or "")
+        if tag_ids:
+            await pub_repo.add_tags(pub.id, tag_ids)
+    await session.commit()
+    return len(publications)
 
 
 async def _ingest_items(
@@ -177,15 +260,40 @@ async def _ingest_items(
     parser: Parser,
     items: list[dict[str, Any]],
     tags: list[Tag],
+    settings: Settings,
 ) -> int:
     pub_repo = PublicationRepository(session)
     saved = 0
     now = datetime.datetime.utcnow()
+    max_age = datetime.timedelta(days=settings.publication_max_age_days)
 
     for raw in items:
         normalized = _normalize_item(raw, now)
         if not normalized:
             continue
+
+        if normalized.vacancy_created_at is None:
+            if not settings.publication_accept_missing_date:
+                logger.info(
+                    "skip publication without vacancy_created_at",
+                    extra={"url": normalized.url, "parser_id": str(parser.id)},
+                )
+                continue
+            logger.warning(
+                "accepting publication without real publish date",
+                extra={"url": normalized.url, "parser_id": str(parser.id)},
+            )
+        elif (now - normalized.vacancy_created_at) > max_age:
+            logger.info(
+                "skip stale publication",
+                extra={
+                    "url": normalized.url,
+                    "age_days": (now - normalized.vacancy_created_at).days,
+                    "parser_id": str(parser.id),
+                },
+            )
+            continue
+
         duplicate = await pub_repo.exists_duplicate(
             url=normalized.url,
             title=normalized.title,
@@ -210,7 +318,7 @@ async def _ingest_items(
         session.add(pub)
         await session.flush()
 
-        tag_ids = _match_tags(tags, f"{normalized.title} {normalized.description}")
+        tag_ids = _match_tags(tags, normalized.title, normalized.description)
         if tag_ids:
             await pub_repo.add_tags(pub.id, tag_ids)
 
@@ -243,7 +351,7 @@ async def run_due_parsers(
                 parser.executable_file_path, cwd=settings.parsers_workdir
             )
             received = len(items)
-            saved = await _ingest_items(session, parser, items, tags)
+            saved = await _ingest_items(session, parser, items, tags, settings)
             parser.last_parsed_at = now
             success = True
         except Exception as exc:  # pragma: no cover - network/cmd errors

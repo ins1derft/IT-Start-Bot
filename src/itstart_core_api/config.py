@@ -25,6 +25,27 @@ class Settings(BaseSettings):
     publication_fallback_interval_minutes: int = 60
     parsers_poll_interval_minutes: int = 5
     parsers_workdir: str = "."
+    publication_max_age_days: int = Field(
+        90, validation_alias="PUBLICATION_MAX_AGE_DAYS"
+    )
+    publication_accept_missing_date: bool = Field(
+        True, validation_alias="PUBLICATION_ACCEPT_MISSING_DATE"
+    )
+    delivery_v2_enabled: bool = Field(False, validation_alias="DELIVERY_V2_ENABLED")
+    default_timezone_offset_min: int = Field(
+        180, validation_alias="DEFAULT_TIMEZONE_OFFSET_MIN"
+    )
+    telegram_rate_limit_rps: int = Field(20, validation_alias="TELEGRAM_RATE_LIMIT_RPS")
+    hh_employer_ids_raw: str = Field("", validation_alias="HH_EMPLOYER_IDS")
+    hh_text_queries_raw: str = Field("", validation_alias="HH_TEXT_QUERIES")
+
+    @property
+    def hh_employer_ids(self) -> list[str]:
+        return [e.strip() for e in self.hh_employer_ids_raw.split(",") if e.strip()]
+
+    @property
+    def hh_text_queries(self) -> list[str]:
+        return [q.strip() for q in self.hh_text_queries_raw.split(",") if q.strip()]
     pgp_public_key: str | None = Field(None, validation_alias="PGP_PUBLIC_KEY")
     bot_token: str | None = Field(None, validation_alias="BOT_TOKEN")
     bot_channel_id: str | None = Field(None, validation_alias="BOT_CHANNEL_ID")
