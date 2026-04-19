@@ -119,7 +119,12 @@ async def seed_startup():
                     extra={"username": settings.admin_default_username},
                 )
 
-        # Seed default T‑Bank parser if missing
+        # Seed default T‑Bank parser if missing.
+        # Начиная с CR-0002 PR-5: legacy tbank/vk парсеры не отдают
+        # vacancy_created_at, поэтому сидируем их с is_active=False — первичным
+        # источником вакансий TBank/VK становится единый hh_parser по
+        # employer_id (см. ниже). Включить их обратно можно вручную через
+        # админку после починки источников даты.
         parser_repo = ParserRepository(session)
         existing_tbank = await session.execute(
             parser_repo.base_query().where(Parser.source_name == "tbank")
@@ -131,11 +136,11 @@ async def seed_startup():
                 type=ParserType.website_parser,
                 parsing_interval=60,
                 parsing_start_time=datetime.datetime.utcnow(),
-                is_active=True,
+                is_active=False,
             )
-            logger.info("Seeded default tbank parser")
+            logger.info("Seeded tbank parser (disabled by default)")
 
-        # Seed default VK parser if missing
+        # Seed default VK parser if missing (disabled — см. комментарий у tbank).
         existing_vk = await session.execute(
             parser_repo.base_query().where(Parser.source_name == "vk")
         )
@@ -146,9 +151,9 @@ async def seed_startup():
                 type=ParserType.website_parser,
                 parsing_interval=60,
                 parsing_start_time=datetime.datetime.utcnow(),
-                is_active=True,
+                is_active=False,
             )
-            logger.info("Seeded default vk parser")
+            logger.info("Seeded vk parser (disabled by default)")
 
         # Seed default Nastachku parser if missing
         existing_nastachku = await session.execute(
@@ -194,6 +199,28 @@ async def seed_startup():
                 is_active=True,
             )
             logger.info("Seeded default internships parser")
+
+        # Seed hh.ru парсеры по каждому employer_id из HH_EMPLOYER_IDS.
+        # См. docs/cr/0002-publication-freshness.md A.3/A.4 — hh.ru отдаёт
+        # корректный datePosted/validThrough в JSON-LD JobPosting, чем заменяет
+        # неработающие tbank/vk парсеры.
+        for employer_id in settings.hh_employer_ids:
+            source_name = f"hh-{employer_id}"
+            existing_hh = await session.execute(
+                parser_repo.base_query().where(Parser.source_name == source_name)
+            )
+            if existing_hh.scalar_one_or_none() is None:
+                parser_repo.create(
+                    source_name=source_name,
+                    executable_file_path=(
+                        f"python3 parsers/hh_parser.py --employer {employer_id} --output -"
+                    ),
+                    type=ParserType.website_parser,
+                    parsing_interval=180,
+                    parsing_start_time=datetime.datetime.utcnow(),
+                    is_active=True,
+                )
+                logger.info("Seeded hh parser", extra={"employer_id": employer_id})
 
         await session.commit()
 

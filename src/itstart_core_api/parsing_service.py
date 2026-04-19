@@ -36,7 +36,7 @@ class NormalizedItem:
     url: str
     type: PublicationType
     created_at: datetime.datetime
-    vacancy_created_at: datetime.datetime
+    vacancy_created_at: datetime.datetime | None
 
 
 @dataclass
@@ -47,7 +47,9 @@ class ParserRunStats:
     saved: int
 
 
-def _parse_datetime(value: Any, fallback: datetime.datetime) -> datetime.datetime:
+def _parse_datetime(
+    value: Any, fallback: datetime.datetime | None
+) -> datetime.datetime | None:
     if isinstance(value, datetime.datetime):
         dt = value
     elif isinstance(value, str):
@@ -79,8 +81,8 @@ def _normalize_item(raw: dict[str, Any], now: datetime.datetime) -> NormalizedIt
     except ValueError:
         pub_type = PublicationType.job
 
-    created_at = _parse_datetime(raw.get("created_at"), now)
-    vacancy_created_at = _parse_datetime(raw.get("vacancy_created_at"), created_at)
+    created_at = _parse_datetime(raw.get("created_at"), now) or now
+    vacancy_created_at = _parse_datetime(raw.get("vacancy_created_at"), None)
 
     return NormalizedItem(
         title=title,
@@ -177,15 +179,40 @@ async def _ingest_items(
     parser: Parser,
     items: list[dict[str, Any]],
     tags: list[Tag],
+    settings: Settings,
 ) -> int:
     pub_repo = PublicationRepository(session)
     saved = 0
     now = datetime.datetime.utcnow()
+    max_age = datetime.timedelta(days=settings.publication_max_age_days)
 
     for raw in items:
         normalized = _normalize_item(raw, now)
         if not normalized:
             continue
+
+        if normalized.vacancy_created_at is None:
+            if not settings.publication_accept_missing_date:
+                logger.info(
+                    "skip publication without vacancy_created_at",
+                    extra={"url": normalized.url, "parser_id": str(parser.id)},
+                )
+                continue
+            logger.warning(
+                "accepting publication without real publish date",
+                extra={"url": normalized.url, "parser_id": str(parser.id)},
+            )
+        elif (now - normalized.vacancy_created_at) > max_age:
+            logger.info(
+                "skip stale publication",
+                extra={
+                    "url": normalized.url,
+                    "age_days": (now - normalized.vacancy_created_at).days,
+                    "parser_id": str(parser.id),
+                },
+            )
+            continue
+
         duplicate = await pub_repo.exists_duplicate(
             url=normalized.url,
             title=normalized.title,
@@ -243,7 +270,7 @@ async def run_due_parsers(
                 parser.executable_file_path, cwd=settings.parsers_workdir
             )
             received = len(items)
-            saved = await _ingest_items(session, parser, items, tags)
+            saved = await _ingest_items(session, parser, items, tags, settings)
             parser.last_parsed_at = now
             success = True
         except Exception as exc:  # pragma: no cover - network/cmd errors

@@ -7,12 +7,16 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from itstart_core_api import models
 from itstart_core_api.repositories import TagRepository
-from itstart_domain import PublicationType, TagCategory
+from itstart_domain import FreshnessWindow, NotifyMode, PublicationType, TagCategory
 from itstart_tg_bot.service import (
     block_user,
     get_preferences,
+    get_subscriptions,
+    parse_notify_time,
     parse_tokens,
     search_publications,
+    set_subscription_freshness,
+    set_subscription_notify,
     split_tokens,
     subscribe_tokens,
     unsubscribe_tokens,
@@ -143,3 +147,96 @@ async def test_subscribe_requires_type_and_details():
         # Type provided without occupation — now allowed
         result = await subscribe_tokens(session, tg_id=999, tokens=["jobs", "python"])
         assert PublicationType.job in result["types"]
+
+
+@pytest.mark.asyncio
+async def test_subscribe_saves_freshness_and_set_subscription_freshness_updates_it():
+    engine, Session = make_session()
+    async with engine.begin() as conn:
+        await conn.run_sync(models.Base.metadata.create_all)
+    async with Session() as session:
+        tag_repo = TagRepository(session)
+        tag_repo.create("python", TagCategory.language)
+        await session.commit()
+
+        result = await subscribe_tokens(
+            session,
+            tg_id=555,
+            tokens=["jobs", "python"],
+            freshness=FreshnessWindow.three_days,
+        )
+        assert result["freshness"] == FreshnessWindow.three_days
+
+        subs = await get_subscriptions(session, 555)
+        assert len(subs) == 1
+        assert subs[0].freshness == FreshnessWindow.three_days
+
+        ok = await set_subscription_freshness(
+            session, 555, PublicationType.job, FreshnessWindow.month
+        )
+        assert ok is True
+
+        subs_after = await get_subscriptions(session, 555)
+        assert subs_after[0].freshness == FreshnessWindow.month
+
+
+@pytest.mark.asyncio
+async def test_subscribe_defaults_to_week_when_freshness_not_provided():
+    engine, Session = make_session()
+    async with engine.begin() as conn:
+        await conn.run_sync(models.Base.metadata.create_all)
+    async with Session() as session:
+        tag_repo = TagRepository(session)
+        tag_repo.create("python", TagCategory.language)
+        await session.commit()
+
+        await subscribe_tokens(session, tg_id=556, tokens=["jobs", "python"])
+        subs = await get_subscriptions(session, 556)
+        assert subs[0].freshness == FreshnessWindow.week
+
+
+@pytest.mark.asyncio
+async def test_set_subscription_notify_mode_and_time():
+    engine, Session = make_session()
+    async with engine.begin() as conn:
+        await conn.run_sync(models.Base.metadata.create_all)
+    async with Session() as session:
+        tag_repo = TagRepository(session)
+        tag_repo.create("python", TagCategory.language)
+        await session.commit()
+
+        await subscribe_tokens(session, tg_id=600, tokens=["jobs", "python"])
+
+        import datetime
+
+        ok = await set_subscription_notify(
+            session,
+            600,
+            PublicationType.job,
+            NotifyMode.scheduled,
+            datetime.time(9, 30),
+        )
+        assert ok is True
+
+        subs = await get_subscriptions(session, 600)
+        assert subs[0].notify_mode == NotifyMode.scheduled
+        assert subs[0].notify_time == datetime.time(9, 30)
+
+        # переключение на off — notify_time сбрасывается
+        ok = await set_subscription_notify(
+            session, 600, PublicationType.job, NotifyMode.off
+        )
+        assert ok is True
+        subs = await get_subscriptions(session, 600)
+        assert subs[0].notify_mode == NotifyMode.off
+        assert subs[0].notify_time is None
+
+
+def test_parse_notify_time_accepts_valid_formats():
+    import datetime
+
+    assert parse_notify_time("09:00") == datetime.time(9, 0)
+    assert parse_notify_time("18:30") == datetime.time(18, 30)
+    assert parse_notify_time("9.00") == datetime.time(9, 0)
+    assert parse_notify_time("garbage") is None
+    assert parse_notify_time("25:00") is None

@@ -1,8 +1,11 @@
 """Shared domain models and enums used by both core API and Telegram bot."""
 
 from .models import (
+    FRESHNESS_DAYS,
     AdminRole,
     AdminUser,
+    FreshnessWindow,
+    NotifyMode,
     Parser,
     ParserType,
     ParsingResult,
@@ -17,8 +20,11 @@ from .models import (
 )
 
 __all__ = [
+    "FRESHNESS_DAYS",
     "AdminRole",
     "AdminUser",
+    "FreshnessWindow",
+    "NotifyMode",
     "Parser",
     "ParserType",
     "ParsingResult",

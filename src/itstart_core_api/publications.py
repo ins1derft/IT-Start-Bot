@@ -4,6 +4,7 @@ import datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -13,9 +14,14 @@ from .auth import get_current_admin
 from .config import get_settings
 from .crypto import encrypt_contact_info
 from .dependencies import get_db_session
-from .models import Publication, PublicationTag
+from .models import Publication, PublicationDelivery, PublicationTag
 from .repositories import AdminAuditRepository, PublicationRepository, TagRepository
-from .schemas import PublicationCreate, PublicationRead
+from .schemas import (
+    DeliveryStatsRead,
+    PublicationCreate,
+    PublicationDeliveryRead,
+    PublicationRead,
+)
 from .tasks import send_publication_with_session
 
 router = APIRouter(prefix="/admin/publications", tags=["publications"])
@@ -260,6 +266,52 @@ async def decline_publication(
     )
     await session.commit()
     return None
+
+
+@router.get("/delivery/stats", response_model=DeliveryStatsRead)
+async def delivery_stats(
+    session: AsyncSession = Depends(get_db_session),
+    current=Depends(get_current_admin),
+) -> DeliveryStatsRead:
+    import datetime as _dt
+
+    day_ago = _dt.datetime.utcnow() - _dt.timedelta(days=1)
+
+    pending = await session.scalar(
+        select(func.count()).select_from(PublicationDelivery).where(
+            PublicationDelivery.sent_at.is_(None)
+        )
+    )
+    sent = await session.scalar(
+        select(func.count()).select_from(PublicationDelivery).where(
+            PublicationDelivery.sent_at.is_not(None),
+            PublicationDelivery.sent_at >= day_ago,
+        )
+    )
+    failed = await session.scalar(
+        select(func.count()).select_from(PublicationDelivery).where(
+            PublicationDelivery.error.is_not(None),
+            PublicationDelivery.queued_at >= day_ago,
+        )
+    )
+    return DeliveryStatsRead(
+        pending=int(pending or 0),
+        sent_last_24h=int(sent or 0),
+        failed_last_24h=int(failed or 0),
+    )
+
+
+@router.get("/{pub_id}/delivery", response_model=list[PublicationDeliveryRead])
+async def publication_delivery(
+    pub_id: UUID,
+    session: AsyncSession = Depends(get_db_session),
+    current=Depends(get_current_admin),
+) -> list[PublicationDeliveryRead]:
+    result = await session.execute(
+        select(PublicationDelivery).where(PublicationDelivery.publication_id == pub_id)
+    )
+    rows = list(result.scalars())
+    return [PublicationDeliveryRead.model_validate(r) for r in rows]
 
 
 @router.post("/{pub_id}/approve-and-send", status_code=204)

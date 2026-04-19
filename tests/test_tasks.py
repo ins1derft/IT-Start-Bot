@@ -11,14 +11,19 @@ from itstart_core_api.tasks import (
     _eligible_subscriptions,
     _format_publication,
     _parse_publication_type,
+    _passes_freshness,
     _send_telegram_message,
+    _send_telegram_message_with_retry,
     cleanup_old_publications,
+    deliver_due,
+    enqueue_publication,
     run_parsers,
     send_deadline_reminders,
     send_publication_now,
     send_publication_with_session,
     send_publications,
 )
+from itstart_domain import FreshnessWindow, NotifyMode
 
 
 @pytest.mark.asyncio
@@ -565,3 +570,339 @@ async def test_send_telegram_message_uses_httpx_client(monkeypatch):
     await _send_telegram_message("token", 123, "hello")
     assert calls
     assert "token" in calls[0][0]
+
+
+def _pub_with_vacancy_date(dt: datetime.datetime | None) -> models.Publication:
+    now = datetime.datetime.utcnow()
+    return models.Publication(
+        id=uuid4(),
+        title="T",
+        description="d",
+        type=models.PublicationType.job,
+        company="C",
+        url=f"u-{uuid4()}",
+        created_at=now,
+        vacancy_created_at=dt,
+        status="ready",
+        is_declined=False,
+    )
+
+
+def _sub_with_freshness(freshness: FreshnessWindow) -> models.TgUserSubscription:
+    return models.TgUserSubscription(
+        id=uuid4(),
+        user_id=uuid4(),
+        publication_type=models.PublicationType.job,
+        freshness=freshness,
+    )
+
+
+def test_passes_freshness_windows() -> None:
+    now = datetime.datetime.utcnow()
+    fresh_pub = _pub_with_vacancy_date(now - datetime.timedelta(days=2))
+    stale_pub = _pub_with_vacancy_date(now - datetime.timedelta(days=30))
+
+    assert _passes_freshness(_sub_with_freshness(FreshnessWindow.week), fresh_pub, now) is True
+    assert _passes_freshness(_sub_with_freshness(FreshnessWindow.week), stale_pub, now) is False
+    assert _passes_freshness(_sub_with_freshness(FreshnessWindow.month), stale_pub, now) is True
+    assert _passes_freshness(_sub_with_freshness(FreshnessWindow.all), stale_pub, now) is True
+
+
+def test_passes_freshness_null_date() -> None:
+    now = datetime.datetime.utcnow()
+    null_pub = _pub_with_vacancy_date(None)
+
+    assert _passes_freshness(_sub_with_freshness(FreshnessWindow.week), null_pub, now) is False
+    assert _passes_freshness(_sub_with_freshness(FreshnessWindow.all), null_pub, now) is True
+
+
+@pytest.mark.asyncio
+async def test_cleanup_uses_vacancy_date(monkeypatch, tmp_path):
+    db_path = tmp_path / "cleanup_freshness.db"
+    monkeypatch.setenv("POSTGRES_DSN", f"sqlite+aiosqlite:///{db_path}")
+    monkeypatch.setenv("SECRET_KEY", "secret")
+    settings = Settings()
+    engine = create_async_engine(settings.database_url, future=True)
+    Session = async_sessionmaker(engine, expire_on_commit=False)
+
+    async with engine.begin() as conn:
+        await conn.run_sync(models.Base.metadata.create_all)
+
+    now = datetime.datetime.utcnow()
+
+    async with Session() as session:
+        # created_at свежий, vacancy_created_at старый → должна удалиться
+        old_vacancy = models.Publication(
+            id=uuid4(),
+            title="OldVacancy",
+            description="d",
+            type=models.PublicationType.job,
+            company="C",
+            url="u-old-v",
+            created_at=now,
+            vacancy_created_at=now - datetime.timedelta(days=120),
+            status="sent",
+            is_declined=False,
+        )
+        # created_at старый, vacancy_created_at свежий → должна остаться
+        fresh_vacancy = models.Publication(
+            id=uuid4(),
+            title="FreshVacancy",
+            description="d",
+            type=models.PublicationType.job,
+            company="C",
+            url="u-fresh-v",
+            created_at=now - datetime.timedelta(days=120),
+            vacancy_created_at=now,
+            status="sent",
+            is_declined=False,
+        )
+        # vacancy_created_at NULL, created_at старый → удалится по fallback
+        null_old = models.Publication(
+            id=uuid4(),
+            title="NullOld",
+            description="d",
+            type=models.PublicationType.job,
+            company="C",
+            url="u-null-old",
+            created_at=now - datetime.timedelta(days=120),
+            vacancy_created_at=None,
+            status="sent",
+            is_declined=False,
+        )
+        # vacancy_created_at NULL, created_at свежий → остаётся
+        null_fresh = models.Publication(
+            id=uuid4(),
+            title="NullFresh",
+            description="d",
+            type=models.PublicationType.job,
+            company="C",
+            url="u-null-fresh",
+            created_at=now,
+            vacancy_created_at=None,
+            status="sent",
+            is_declined=False,
+        )
+        session.add_all([old_vacancy, fresh_vacancy, null_old, null_fresh])
+        await session.commit()
+
+    monkeypatch.setattr("itstart_core_api.tasks.get_settings", lambda: settings)
+    await cleanup_old_publications(days=90)
+
+    async with Session() as session:
+        titles = {
+            p.title
+            for p in (await session.execute(select(models.Publication))).scalars().all()
+        }
+        assert titles == {"FreshVacancy", "NullFresh"}
+
+
+@pytest.mark.asyncio
+async def test_enqueue_publication_creates_delivery_and_sends_immediate(
+    monkeypatch, tmp_path
+):
+    db_path = tmp_path / "enqueue.db"
+    monkeypatch.setenv("POSTGRES_DSN", f"sqlite+aiosqlite:///{db_path}")
+    monkeypatch.setenv("SECRET_KEY", "secret")
+    settings = Settings()
+    settings.bot_token = "token"
+    engine = create_async_engine(settings.database_url, future=True)
+    Session = async_sessionmaker(engine, expire_on_commit=False)
+
+    async with engine.begin() as conn:
+        await conn.run_sync(models.Base.metadata.create_all)
+
+    now = datetime.datetime.utcnow()
+    pub_id = uuid4()
+    async with Session() as session:
+        pub = models.Publication(
+            id=pub_id,
+            title="Job",
+            description="d",
+            type=models.PublicationType.job,
+            company="C",
+            url="u-enq",
+            created_at=now,
+            vacancy_created_at=now,
+            status="ready",
+            is_declined=False,
+        )
+        session.add(pub)
+        user_imm = models.TgUser(
+            id=uuid4(), tg_id=501, register_at=now, is_active=True
+        )
+        user_sched = models.TgUser(
+            id=uuid4(), tg_id=502, register_at=now, is_active=True
+        )
+        user_off = models.TgUser(
+            id=uuid4(), tg_id=503, register_at=now, is_active=True
+        )
+        session.add_all([user_imm, user_sched, user_off])
+        await session.flush()
+        session.add_all(
+            [
+                models.TgUserSubscription(
+                    user_id=user_imm.id,
+                    publication_type=models.PublicationType.job,
+                    notify_mode=NotifyMode.immediate,
+                ),
+                models.TgUserSubscription(
+                    user_id=user_sched.id,
+                    publication_type=models.PublicationType.job,
+                    notify_mode=NotifyMode.scheduled,
+                    notify_time=datetime.time(9, 0),
+                ),
+                models.TgUserSubscription(
+                    user_id=user_off.id,
+                    publication_type=models.PublicationType.job,
+                    notify_mode=NotifyMode.off,
+                ),
+            ]
+        )
+        await session.commit()
+
+    sent: list[int | str] = []
+
+    async def fake_send(_token, chat_id, _text):
+        sent.append(chat_id)
+        return None
+
+    monkeypatch.setattr("itstart_core_api.tasks.get_settings", lambda: settings)
+    monkeypatch.setattr(
+        "itstart_core_api.tasks._send_telegram_message_with_retry", fake_send
+    )
+
+    queued = await enqueue_publication(pub_id)
+    assert queued == 2  # immediate + scheduled; off — пропущен
+    assert sent == [501]  # немедленно отправлено только immediate-юзеру
+
+    async with Session() as session:
+        rows = (
+            await session.execute(select(models.PublicationDelivery))
+        ).scalars().all()
+        by_user = {int((await session.get(models.TgUser, r.user_id)).tg_id): r for r in rows}
+        assert by_user[501].sent_at is not None
+        assert by_user[502].sent_at is None
+
+
+@pytest.mark.asyncio
+async def test_deliver_due_sends_only_matching_window(monkeypatch, tmp_path):
+    db_path = tmp_path / "deliver.db"
+    monkeypatch.setenv("POSTGRES_DSN", f"sqlite+aiosqlite:///{db_path}")
+    monkeypatch.setenv("SECRET_KEY", "secret")
+    monkeypatch.setenv("DELIVERY_V2_ENABLED", "true")
+    settings = Settings()
+    settings.bot_token = "token"
+
+    engine = create_async_engine(settings.database_url, future=True)
+    Session = async_sessionmaker(engine, expire_on_commit=False)
+
+    async with engine.begin() as conn:
+        await conn.run_sync(models.Base.metadata.create_all)
+
+    now = datetime.datetime.utcnow()
+    msk_now = now + datetime.timedelta(minutes=settings.default_timezone_offset_min)
+    current_time = msk_now.time().replace(second=0, microsecond=0)
+    other_time = (datetime.datetime.combine(datetime.date.today(), current_time)
+                  + datetime.timedelta(hours=3)).time()
+
+    async with Session() as session:
+        pub = models.Publication(
+            id=uuid4(),
+            title="Digest",
+            description="d",
+            type=models.PublicationType.job,
+            company="C",
+            url="u-digest",
+            created_at=now,
+            vacancy_created_at=now,
+            status="ready",
+            is_declined=False,
+        )
+        session.add(pub)
+        user_now = models.TgUser(
+            id=uuid4(), tg_id=701, register_at=now, is_active=True
+        )
+        user_other = models.TgUser(
+            id=uuid4(), tg_id=702, register_at=now, is_active=True
+        )
+        session.add_all([user_now, user_other])
+        await session.flush()
+        session.add_all(
+            [
+                models.TgUserSubscription(
+                    user_id=user_now.id,
+                    publication_type=models.PublicationType.job,
+                    notify_mode=NotifyMode.scheduled,
+                    notify_time=current_time,
+                ),
+                models.TgUserSubscription(
+                    user_id=user_other.id,
+                    publication_type=models.PublicationType.job,
+                    notify_mode=NotifyMode.scheduled,
+                    notify_time=other_time,
+                ),
+            ]
+        )
+        session.add_all(
+            [
+                models.PublicationDelivery(user_id=user_now.id, publication_id=pub.id),
+                models.PublicationDelivery(user_id=user_other.id, publication_id=pub.id),
+            ]
+        )
+        await session.commit()
+
+    sent_chats: list[int | str] = []
+
+    async def fake_send(_token, chat_id, _text):
+        sent_chats.append(chat_id)
+        return None
+
+    monkeypatch.setattr("itstart_core_api.tasks.get_settings", lambda: settings)
+    monkeypatch.setattr(
+        "itstart_core_api.tasks._send_telegram_message_with_retry", fake_send
+    )
+
+    dispatched = await deliver_due()
+    assert dispatched == 1
+    assert sent_chats == [701]
+
+
+@pytest.mark.asyncio
+async def test_send_telegram_message_with_retry_handles_429(monkeypatch):
+    calls: list[int] = []
+
+    class DummyResp:
+        def __init__(self, status_code: int, payload: dict | None = None):
+            self.status_code = status_code
+            self.content = b"{}"
+            self.text = ""
+            self._payload = payload or {}
+
+        def json(self):
+            return self._payload
+
+    class DummyClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, json):  # noqa: A002
+            calls.append(len(calls))
+            if len(calls) == 1:
+                return DummyResp(429, {"parameters": {"retry_after": 0}})
+            return DummyResp(200)
+
+    async def no_sleep(_sec):
+        return None
+
+    monkeypatch.setattr("itstart_core_api.tasks.httpx.AsyncClient", DummyClient)
+    monkeypatch.setattr("asyncio.sleep", no_sleep)
+    err = await _send_telegram_message_with_retry("token", 123, "hi")
+    assert err is None
+    assert len(calls) == 2

@@ -91,10 +91,10 @@ HEAD: **558fa85** (см. `git log -n 1`)
   - Code (отправляются только `new/ready`): `src/itstart_core_api/tasks.py:107`
   - Code (редактирование помечает `is_edited`, но не шлёт): `src/itstart_core_api/publications.py:219`
 
-- [ ] **GAP-015 ❌ Команда `/settings` для управления уведомлениями о дедлайнах отсутствует** (требование устава/roadmap).
-  - Docs: `docs/roadmap.md:67`, `docs/Устав проекта.pdf` (3.1.3 “/settings”)
-  - Code: `src/itstart_tg_bot/bot.py:104` (в /help нет `/settings`, хендлеров нет)
-  - Примечание: флаг `deadline_reminder` в БД есть, но UI/бот не даёт управлять (по умолчанию `True`): `src/itstart_core_api/repositories.py:140`
+- [ ] **GAP-015 ⚠️ Частично закрыт (PR-1 по CR-0002)** — команда `/settings` добавлена, но покрывает только `freshness` (окно свежести публикаций).
+  - Docs: `docs/roadmap.md:67`, `docs/Устав проекта.pdf` (3.1.3 “/settings”); `docs/cr/0002-publication-freshness.md`
+  - Code: `src/itstart_tg_bot/bot.py` (cmd_settings, freshness_set callback)
+  - Осталось: управление `deadline_reminder`, смена тегов подписки, отключение типа без потери подписки.
 
 - [ ] **GAP-016 ⚠️ Inline‑кнопки по ТЗ не реализованы**: в боте используется reply‑keyboard, а не inline‑keyboard с callback’ами.
   - Docs: `docs/ТЗ. User stories.docx` (6.2 “Панель inline‑кнопок …”)

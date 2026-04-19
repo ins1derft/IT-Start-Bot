@@ -31,6 +31,33 @@ class TagCategory(StrEnum):
     duration = "duration"
 
 
+class FreshnessWindow(StrEnum):
+    day = "day"
+    three_days = "3d"
+    week = "week"
+    two_weeks = "2w"
+    month = "month"
+    three_months = "3m"
+    all = "all"
+
+
+FRESHNESS_DAYS: dict[FreshnessWindow, int | None] = {
+    FreshnessWindow.day: 1,
+    FreshnessWindow.three_days: 3,
+    FreshnessWindow.week: 7,
+    FreshnessWindow.two_weeks: 14,
+    FreshnessWindow.month: 30,
+    FreshnessWindow.three_months: 90,
+    FreshnessWindow.all: None,
+}
+
+
+class NotifyMode(StrEnum):
+    immediate = "immediate"
+    scheduled = "scheduled"
+    off = "off"
+
+
 class Tag(BaseModel):
     id: UUID
     name: str
@@ -48,7 +75,7 @@ class Publication(BaseModel):
     url: str
     source_id: UUID | None = None
     created_at: datetime
-    vacancy_created_at: datetime
+    vacancy_created_at: datetime | None = None
     updated_at: datetime | None = None
     editor_id: UUID | None = None
     is_edited: bool = False
@@ -74,6 +101,9 @@ class TgUserSubscription(BaseModel):
     user_id: UUID
     publication_type: PublicationType
     deadline_reminder: bool = True
+    freshness: FreshnessWindow = FreshnessWindow.week
+    notify_mode: NotifyMode = NotifyMode.immediate
+    notify_time: datetime | None = None
 
 
 class TgUserSubscriptionTag(BaseModel):

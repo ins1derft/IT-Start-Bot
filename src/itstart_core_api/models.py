@@ -1,13 +1,20 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, time
 from uuid import UUID, uuid4
 
-from sqlalchemy import BigInteger, Enum, ForeignKey, Index, LargeBinary, Text, UniqueConstraint
+from sqlalchemy import BigInteger, Enum, ForeignKey, Index, LargeBinary, Text, Time, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
-from itstart_domain import AdminRole, ParserType, PublicationType, TagCategory
+from itstart_domain import (
+    AdminRole,
+    FreshnessWindow,
+    NotifyMode,
+    ParserType,
+    PublicationType,
+    TagCategory,
+)
 
 
 class Base(DeclarativeBase):
@@ -31,7 +38,7 @@ class Publication(Base):
     url: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     source_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True))
     created_at: Mapped[datetime] = mapped_column(nullable=False)
-    vacancy_created_at: Mapped[datetime] = mapped_column(nullable=False)
+    vacancy_created_at: Mapped[datetime | None] = mapped_column(nullable=True)
     updated_at: Mapped[datetime | None]
     editor_id: Mapped[UUID | None] = mapped_column(PGUUID(as_uuid=True))
     is_edited: Mapped[bool] = mapped_column(default=False, nullable=False)
@@ -109,6 +116,17 @@ class TgUserSubscription(Base):
         Enum(PublicationType, name="publication_type"), nullable=False
     )
     deadline_reminder: Mapped[bool] = mapped_column(default=True, nullable=False)
+    freshness: Mapped[FreshnessWindow] = mapped_column(
+        Enum(FreshnessWindow, name="freshness_window", native_enum=False, length=16),
+        nullable=False,
+        default=FreshnessWindow.week,
+    )
+    notify_mode: Mapped[NotifyMode] = mapped_column(
+        Enum(NotifyMode, name="notify_mode", native_enum=False, length=16),
+        nullable=False,
+        default=NotifyMode.immediate,
+    )
+    notify_time: Mapped[time | None] = mapped_column(Time(), nullable=True)
 
     user: Mapped[TgUser] = relationship(back_populates="subscriptions")
     tags: Mapped[list[TgUserSubscriptionTag]] = relationship(
@@ -218,6 +236,20 @@ class AdminAuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(nullable=False, default=datetime.utcnow)
 
 
+class PublicationDelivery(Base):
+    __tablename__ = "publication_delivery"
+
+    user_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("tg_user.id", ondelete="CASCADE"), primary_key=True
+    )
+    publication_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("publication.id", ondelete="CASCADE"), primary_key=True
+    )
+    queued_at: Mapped[datetime] = mapped_column(nullable=False, default=datetime.utcnow)
+    sent_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
 Index("idx_publication_type_created_at", Publication.type, Publication.created_at.desc())
 Index("idx_publication_tags_tag", PublicationTag.tag_id)
 Index("idx_parsing_result_parser_date", ParsingResult.parser_id, ParsingResult.date)
@@ -226,4 +258,8 @@ Index(
     "idx_tg_user_subscriptions_user_type",
     TgUserSubscription.user_id,
     TgUserSubscription.publication_type,
+)
+Index(
+    "idx_publication_delivery_pending",
+    PublicationDelivery.sent_at,
 )

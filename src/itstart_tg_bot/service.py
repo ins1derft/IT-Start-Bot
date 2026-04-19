@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from uuid import UUID
 
 import redis.asyncio as redis
-from sqlalchemy import delete, func
+from sqlalchemy import delete, func, select
 
 from itstart_core_api import models
 from itstart_core_api.repositories import (
@@ -16,7 +16,9 @@ from itstart_core_api.repositories import (
     TgUserRepository,
     UserPreferenceRepository,
 )
-from itstart_domain import PublicationType
+import datetime as _dt
+
+from itstart_domain import FreshnessWindow, NotifyMode, PublicationType
 
 from .config import get_settings
 
@@ -63,7 +65,14 @@ async def ensure_user(session, tg_id: int):
     return await user_repo.create_or_activate(tg_id, now)
 
 
-async def subscribe_tokens(session, tg_id: int, tokens: Iterable[str]):
+async def subscribe_tokens(
+    session,
+    tg_id: int,
+    tokens: Iterable[str],
+    freshness: FreshnessWindow | None = None,
+    notify_mode: NotifyMode | None = None,
+    notify_time: _dt.time | None = None,
+):
     tag_repo = TagRepository(session)
     tags = await tag_repo.get_all()
     pub_types, tag_ids, unknown = parse_tokens(tokens, tags)
@@ -80,13 +89,97 @@ async def subscribe_tokens(session, tg_id: int, tokens: Iterable[str]):
     target_types = pub_types
 
     for ptype in target_types:
-        sub = await sub_repo.upsert_subscription(user.id, ptype)
+        sub = await sub_repo.upsert_subscription(
+            user.id,
+            ptype,
+            freshness=freshness,
+            notify_mode=notify_mode,
+            notify_time=notify_time,
+        )
         await session.flush()
         await sub_repo.add_tags(sub.id, tag_ids)
 
     await pref_repo.add(user.id, tag_ids)
     await session.commit()
-    return {"types": target_types, "tags": tag_ids, "unknown": unknown}
+    return {
+        "types": target_types,
+        "tags": tag_ids,
+        "unknown": unknown,
+        "freshness": freshness or FreshnessWindow.week,
+        "notify_mode": notify_mode or NotifyMode.immediate,
+        "notify_time": notify_time,
+    }
+
+
+async def get_subscriptions(session, tg_id: int):
+    """Возвращает подписки пользователя (только для активных пользователей)."""
+    user_repo = TgUserRepository(session)
+    user = await user_repo.get_by_tg_id(tg_id)
+    if not user or not user.is_active:
+        return []
+    result = await session.execute(
+        select(models.TgUserSubscription).where(
+            models.TgUserSubscription.user_id == user.id
+        )
+    )
+    return list(result.scalars())
+
+
+async def set_subscription_freshness(
+    session, tg_id: int, pub_type: PublicationType, freshness: FreshnessWindow
+) -> bool:
+    user_repo = TgUserRepository(session)
+    user = await user_repo.get_by_tg_id(tg_id)
+    if not user:
+        return False
+    result = await session.execute(
+        select(models.TgUserSubscription).where(
+            models.TgUserSubscription.user_id == user.id,
+            models.TgUserSubscription.publication_type == pub_type,
+        )
+    )
+    sub = result.scalar_one_or_none()
+    if not sub:
+        return False
+    sub.freshness = freshness
+    await session.commit()
+    return True
+
+
+async def set_subscription_notify(
+    session,
+    tg_id: int,
+    pub_type: PublicationType,
+    mode: NotifyMode,
+    notify_time: _dt.time | None = None,
+) -> bool:
+    user_repo = TgUserRepository(session)
+    user = await user_repo.get_by_tg_id(tg_id)
+    if not user:
+        return False
+    result = await session.execute(
+        select(models.TgUserSubscription).where(
+            models.TgUserSubscription.user_id == user.id,
+            models.TgUserSubscription.publication_type == pub_type,
+        )
+    )
+    sub = result.scalar_one_or_none()
+    if not sub:
+        return False
+    sub.notify_mode = mode
+    sub.notify_time = notify_time if mode == NotifyMode.scheduled else None
+    await session.commit()
+    return True
+
+
+def parse_notify_time(value: str) -> _dt.time | None:
+    value = value.strip()
+    for fmt in ("%H:%M", "%H.%M"):
+        try:
+            return _dt.datetime.strptime(value, fmt).time().replace(second=0, microsecond=0)
+        except ValueError:
+            continue
+    return None
 
 
 async def unsubscribe_tokens(session, tg_id: int, tokens: Iterable[str]):

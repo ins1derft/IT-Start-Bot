@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,6 +15,16 @@ class Settings(BaseSettings):
     )
     sentry_dsn: str | None = None
     bot_channel_id: str | None = None
+    # Новое каноническое имя. Старое BOT_PROXY_URL поддерживается для обратной
+    # совместимости — см. _fallback_proxy_url.
+    telegram_proxy_url: str | None = Field(None, validation_alias="TELEGRAM_PROXY_URL")
+    bot_proxy_url: str | None = Field(None, validation_alias="BOT_PROXY_URL")
+
+    @model_validator(mode="after")
+    def _fallback_proxy_url(self) -> "Settings":
+        if not self.telegram_proxy_url and self.bot_proxy_url:
+            self.telegram_proxy_url = self.bot_proxy_url
+        return self
 
 
 @lru_cache

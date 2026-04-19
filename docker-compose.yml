@@ -1,4 +1,3 @@
-version: "3.9"
 services:
   db:
     image: postgres:15-alpine
@@ -16,6 +15,29 @@ services:
 
   redis:
     image: redis:7-alpine
+
+  # Опциональный SSH-прокси для обхода блокировок Telegram API.
+  # Активируется только через профиль "proxy":
+  #   COMPOSE_PROFILES=proxy docker compose up -d
+  # Без профиля сервис не стартует и tg-bot идёт к api.telegram.org напрямую.
+  proxy:
+    profiles: ["proxy"]
+    build:
+      context: .
+      dockerfile: Dockerfile.proxy
+    environment:
+      PROXY_SSH_USER: ${PROXY_SSH_USER:-root}
+      PROXY_SSH_HOST: ${PROXY_SSH_HOST:-}
+      PROXY_REMOTE_PORT: ${PROXY_REMOTE_PORT:-8888}
+      PROXY_LOCAL_PORT: "8888"
+    secrets:
+      - proxy_key
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8888"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
 
   core-api:
     build:
@@ -49,11 +71,24 @@ services:
     environment:
       POSTGRES_DSN: ${POSTGRES_DSN:-postgresql+asyncpg://itstart:itstart@db:5432/itstart}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      # TELEGRAM_PROXY_URL: внутренний URL SSH-прокси при активном профиле proxy
+      # (обычно http://proxy:8888). При пустом значении — бот идёт напрямую.
+      # BOT_PROXY_URL сохранён ради обратной совместимости старых .env.
+      TELEGRAM_PROXY_URL: ${TELEGRAM_PROXY_URL:-${BOT_PROXY_URL:-}}
+      BOT_PROXY_URL: ${BOT_PROXY_URL:-}
+    extra_hosts:
+      # Сохраняется для обратной совместимости сценария без профиля proxy,
+      # когда пользователь держит SSH-туннель вручную на хосте и пишет
+      # BOT_PROXY_URL=http://host.docker.internal:8888 в .env.
+      - "host.docker.internal:host-gateway"
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_started
+      proxy:
+        condition: service_healthy
+        required: false
     # No public ports; bot works via Telegram API
 
   celery-worker:
@@ -67,11 +102,27 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
       CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/1}
+      # Парсеры (requests.Session с trust_env=True) идут через прокси
+      # только если он задан в .env. NO_PROXY исключает внутренние сервисы.
+      # Берём TELEGRAM_PROXY_URL (новое каноническое имя) или legacy BOT_PROXY_URL.
+      # Хостовый HTTPS_PROXY игнорируется — он указывает на 127.0.0.1 хоста,
+      # что в контейнере адресует сам контейнер.
+      HTTPS_PROXY: ${TELEGRAM_PROXY_URL:-${BOT_PROXY_URL:-}}
+      HTTP_PROXY: ${TELEGRAM_PROXY_URL:-${BOT_PROXY_URL:-}}
+      NO_PROXY: db,redis,core-api,admin,localhost,127.0.0.1
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_started
+      core-api:
+        condition: service_started
+      proxy:
+        condition: service_healthy
+        required: false
+    entrypoint: []
     command:
       [
         "celery",
@@ -98,6 +149,9 @@ services:
         condition: service_healthy
       redis:
         condition: service_started
+      core-api:
+        condition: service_started
+    entrypoint: []
     command:
       [
         "celery",
@@ -122,3 +176,7 @@ services:
 
 volumes:
   db_data:
+
+secrets:
+  proxy_key:
+    file: ${PROXY_KEY_FILE:-./secrets/itstart_proxy_key}

@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1.6
+FROM alpine:3.20
+
+RUN apk add --no-cache openssh-client autossh netcat-openbsd
+
+# Non-root user для autossh (на всякий случай)
+RUN adduser -D -H -s /bin/sh proxy && mkdir -p /home/proxy/.ssh && chown -R proxy:proxy /home/proxy
+USER proxy
+WORKDIR /home/proxy
+
+ENV PROXY_SSH_USER=root \
+    PROXY_SSH_HOST= \
+    PROXY_REMOTE_PORT=8888 \
+    PROXY_LOCAL_PORT=8888
+
+EXPOSE 8888
+
+# Поднимает SSH-туннель; autossh автоматически перезапускает при разрыве.
+CMD ["sh", "-c", "autossh -M 0 -N \
+     -o ServerAliveInterval=30 \
+     -o ServerAliveCountMax=3 \
+     -o ExitOnForwardFailure=yes \
+     -o StrictHostKeyChecking=accept-new \
+     -o UserKnownHostsFile=/home/proxy/.ssh/known_hosts \
+     -i /run/secrets/proxy_key \
+     -L 0.0.0.0:${PROXY_LOCAL_PORT}:127.0.0.1:${PROXY_REMOTE_PORT} \
+     ${PROXY_SSH_USER}@${PROXY_SSH_HOST}"]

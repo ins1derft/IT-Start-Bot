@@ -1,11 +1,18 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, time
 from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-from itstart_domain import AdminRole, ParserType, PublicationType, TagCategory
+from itstart_domain import (
+    AdminRole,
+    FreshnessWindow,
+    NotifyMode,
+    ParserType,
+    PublicationType,
+    TagCategory,
+)
 
 
 class Model(BaseModel):
@@ -26,7 +33,7 @@ class PublicationRead(Model):
     company: str
     url: str
     created_at: datetime
-    vacancy_created_at: datetime
+    vacancy_created_at: datetime | None = None
     updated_at: datetime | None = None
     is_edited: bool
     is_declined: bool
@@ -67,7 +74,24 @@ class SubscriptionRead(Model):
     user_id: UUID
     publication_type: PublicationType
     deadline_reminder: bool
+    freshness: FreshnessWindow = FreshnessWindow.week
+    notify_mode: NotifyMode = NotifyMode.immediate
+    notify_time: time | None = None
     tags: list[SubscriptionTagRead] = Field(default_factory=list)
+
+
+class PublicationDeliveryRead(Model):
+    user_id: UUID
+    publication_id: UUID
+    queued_at: datetime
+    sent_at: datetime | None = None
+    error: str | None = None
+
+
+class DeliveryStatsRead(BaseModel):
+    pending: int
+    sent_last_24h: int
+    failed_last_24h: int
 
 
 class UserPreferenceRead(Model):
